@@ -264,6 +264,10 @@ async fn packet_listener(
         let seq = tcph.sequence_number();
         let ack_num = tcph.acknowledgment_number();
 
+        let tcp_header_len = tcph.slice().len();
+        let payload_start = ip_header_len + tcp_header_len;
+        let payload = buf[payload_start..nbytes].to_vec();
+
         println!(
             "TCP {}:{} -> {}:{} | SYN={} ACK={} FIN={} RST={} | seq={} ack={}",
             src,
@@ -313,6 +317,7 @@ async fn packet_listener(
                         true,
                         true,
                         65535,
+                        &[],
                     )
                         .await?;
                 }
@@ -357,6 +362,7 @@ async fn packet_listener(
                     true,
                     true,
                     65535,
+                    &[],
                 )
                     .await?;
             }
@@ -406,7 +412,7 @@ async fn packet_listener(
                 }
 
                 let (event_tx, event_rx) = mpsc::channel(100);
-                let (segment_tx, segment_rx) = mpsc::channel::<OutgoingSegment>(100);
+                let (segment_tx, mut segment_rx) = mpsc::channel::<OutgoingSegment>(100);
 
                 let send_state = SendState::new(server_isn, peer_window);
 
@@ -437,10 +443,64 @@ async fn packet_listener(
                         segment_tx,
                     ));
 
-                    // The receiver must be consumed by an outgoing-segment
-                    // writer to transmit data. This minimal integration does
-                    // not yet implement that writer.
-                    drop(segment_rx);
+                    let writer_tun = Arc::clone(&tun);
+                    let writer_manager = Arc::clone(&manager);
+                    let connection_key = key;
+
+                    tokio::spawn(async move {
+                        while let Some(segment) = segment_rx.recv().await {
+                            let (ack_number, window) = {
+                                let mut state = match writer_manager.lock() {
+                                    Ok(state) => state,
+                                    Err(_) => {
+                                        eprintln!("TCP manager lock poisoned in writer");
+                                        break;
+                                    }
+                                };
+
+                                match state.connections.get_mut(&connection_key) {
+                                    Some(connection) => {
+                                        // The end of this segment is the next sequence number
+                                        // after its payload.
+                                        let segment_end = segment
+                                            .sequence_number
+                                            .wrapping_add(segment.payload.len() as u32);
+
+                                        // Advance snd_nxt for new data, but never move it
+                                        // backwards when retransmitting an earlier segment.
+                                        if segment_end.wrapping_sub(connection.snd_nxt) < (1u32 << 31) {
+                                            connection.snd_nxt = segment_end;
+                                        }
+
+                                        (
+                                            connection.rcv_nxt,
+                                            connection.receive_window,
+                                        )
+                                    }
+                                    None => break,
+                                }
+                            };
+
+                            if let Err(e) = send_tcp_packet(
+                                &writer_tun,
+                                connection_key.local_ip,
+                                connection_key.remote_ip,
+                                connection_key.local_port,
+                                connection_key.remote_port,
+                                segment.sequence_number,
+                                ack_number,
+                                false,
+                                true,
+                                window,
+                                &segment.payload,
+                            )
+                                .await
+                            {
+                                eprintln!("Failed to transmit TCP data: {}", e);
+                                break;
+                            }
+                        }
+                    });
                 }
             } else if connection_state == TcpState::Established {
                 if let Some(event_tx) = existing_event_tx {
@@ -451,6 +511,73 @@ async fn packet_listener(
                         })
                         .await;
                 }
+            }
+        }
+
+        if !payload.is_empty() {
+            let receive_info = {
+                let mut state = manager.lock().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        "TCP manager lock poisoned",
+                    )
+                })?;
+
+                if let Some(connection) = state.connections.get_mut(&key) {
+                    if connection.state == TcpState::Established {
+                        let accepted = seq == connection.rcv_nxt;
+
+                        if accepted {
+                            connection.rcv_nxt = connection
+                                .rcv_nxt
+                                .wrapping_add(payload.len() as u32);
+                        }
+
+                        Some((
+                            connection.snd_nxt,
+                            connection.rcv_nxt,
+                            connection.receive_window,
+                            accepted,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some((server_seq, ack_number, window, accepted)) = receive_info {
+                eprintln!(
+                    "RECEIVE DEBUG: seq={}, ack_expected={}, payload_len={}, accepted={}",
+                    seq,
+                    ack_number,
+                    payload.len(),
+                    accepted
+                );
+
+                if accepted {
+                    use std::io::Write;
+                    print!("{}", String::from_utf8_lossy(&payload));
+                    let _ = std::io::stdout().flush();
+                }
+
+                // ACK accepted data, or repeat the expected sequence number
+                // if this segment was out of order.
+                send_tcp_packet(
+                    &tun,
+                    local_ip,
+                    remote_ip,
+                    local_port,
+                    remote_port,
+                    server_seq,
+                    ack_number,
+                    false,
+                    true,
+                    window,
+                    &[],
+                )
+                    .await?;
             }
         }
     }
@@ -467,8 +594,9 @@ async fn send_tcp_packet(
     syn: bool,
     ack: bool,
     window_size: u16,
+    payload: &[u8],
 ) -> Result<(), Box<dyn Error>> {
-    let total_len = IP_HEADER_LEN + TCP_HEADER_LEN;
+    let total_len = IP_HEADER_LEN + TCP_HEADER_LEN + payload.len();
     let mut packet = vec![0u8; total_len];
 
     // IPv4 header.
@@ -506,6 +634,9 @@ async fn send_tcp_packet(
 
     packet[tcp_start + 14..tcp_start + 16]
         .copy_from_slice(&window_size.to_be_bytes());
+
+    let payload_start = IP_HEADER_LEN + TCP_HEADER_LEN;
+    packet[payload_start..].copy_from_slice(payload);
 
     let tcp_checksum =
         tcp_checksum_ipv4(source_ip, destination_ip, &packet[tcp_start..]);
