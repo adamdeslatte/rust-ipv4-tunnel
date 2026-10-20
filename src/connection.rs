@@ -155,3 +155,113 @@ impl TcpManager {
         self.connections.remove(key)
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn make_key(remote_port: u16) -> ConnectionKey {
+        ConnectionKey {
+            local_ip: Ipv4Addr::new(10, 0, 0, 1),
+            local_port: 8080,
+            remote_ip: Ipv4Addr::new(10, 0, 0, 2),
+            remote_port,
+        }
+    }
+
+    fn make_connection(key: ConnectionKey) -> Connection {
+        Connection::new_pending(
+            key,
+            1000,
+            2000,
+            65535,
+        )
+    }
+
+    #[test]
+    fn listener_must_be_registered_before_connection_insert() {
+        let mut manager = TcpManager::new();
+        let key = make_key(50000);
+
+        assert!(!manager.insert_pending(make_connection(key)));
+        assert!(manager.connections.is_empty());
+
+        assert!(manager.register_listener(8080));
+        assert!(manager.insert_pending(make_connection(key)));
+        assert_eq!(manager.connections.len(), 1);
+    }
+
+    #[test]
+    fn multiple_clients_can_use_the_same_listening_port() {
+        let mut manager = TcpManager::new();
+        assert!(manager.register_listener(8080));
+
+        let first_key = make_key(50000);
+        let second_key = make_key(50001);
+
+        assert!(manager.insert_pending(make_connection(first_key)));
+        assert!(manager.insert_pending(make_connection(second_key)));
+
+        assert_eq!(manager.connections.len(), 2);
+        assert!(manager.get_connection(&first_key).is_some());
+        assert!(manager.get_connection(&second_key).is_some());
+    }
+
+    #[test]
+    fn duplicate_four_tuple_is_rejected() {
+        let mut manager = TcpManager::new();
+        assert!(manager.register_listener(8080));
+
+        let key = make_key(50000);
+
+        assert!(manager.insert_pending(make_connection(key)));
+        assert!(!manager.insert_pending(make_connection(key)));
+        assert_eq!(manager.connections.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn established_connections_get_distinct_socket_ids() {
+        let mut manager = TcpManager::new();
+        assert!(manager.register_listener(8080));
+
+        let first_key = make_key(50000);
+        let second_key = make_key(50001);
+
+        assert!(manager.insert_pending(make_connection(first_key)));
+        assert!(manager.insert_pending(make_connection(second_key)));
+
+        let (first_tx, _first_rx) = mpsc::channel(1);
+        let (second_tx, _second_rx) = mpsc::channel(1);
+
+        let first_socket = manager
+            .establish(&first_key, first_tx)
+            .expect("first connection should establish");
+
+        let second_socket = manager
+            .establish(&second_key, second_tx)
+            .expect("second connection should establish");
+
+        assert_ne!(first_socket, second_socket);
+        assert_eq!(
+            manager.get_by_socket_id(first_socket).unwrap().key,
+            first_key
+        );
+        assert_eq!(
+            manager.get_by_socket_id(second_socket).unwrap().key,
+            second_key
+        );
+    }
+
+    #[test]
+    fn listener_registration_rejects_port_zero_and_duplicates() {
+        let mut manager = TcpManager::new();
+
+        assert!(!manager.register_listener(0));
+        assert!(manager.register_listener(8080));
+        assert!(!manager.register_listener(8080));
+        assert!(manager.is_listening(8080));
+    }
+}
+
