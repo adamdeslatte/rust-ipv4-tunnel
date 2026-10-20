@@ -548,6 +548,7 @@ async fn packet_listener(
             };
 
             if let Some((server_seq, ack_number, window, accepted)) = receive_info {
+                /*
                 eprintln!(
                     "RECEIVE DEBUG: seq={}, ack_expected={}, payload_len={}, accepted={}",
                     seq,
@@ -555,6 +556,7 @@ async fn packet_listener(
                     payload.len(),
                     accepted
                 );
+                */
 
                 if accepted {
                     use std::io::Write;
