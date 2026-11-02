@@ -174,4 +174,107 @@ mod tests {
         drop(event_tx);
         handle.await.unwrap();
     }
+    #[test]
+    fn large_message_respects_sliding_window() {
+        let rto = Duration::from_secs(1);
+        let mut state = SendState::new(1000, 2000);
+
+        let original: Vec<u8> = (0..100_000)
+            .map(|i| (i % 256) as u8)
+            .collect();
+
+        state.queue_data(&original);
+
+        let mut received = Vec::new();
+        let mut expected_seq = 1001u32;
+
+        while received.len() < original.len() {
+            let segment = state
+                .next_segment(1000, rto)
+                .expect("Sender stopped before sending all data");
+
+            assert_eq!(segment.sequence_number, expected_seq);
+            assert!(state.bytes_in_flight() <= 2000);
+
+            expected_seq = expected_seq.wrapping_add(segment.payload.len() as u32);
+            received.extend_from_slice(&segment.payload);
+
+            assert!(state.process_ack(expected_seq, 2000, rto));
+        }
+
+        assert_eq!(received, original);
+        assert_eq!(state.buffered_bytes(), 0);
+        assert_eq!(state.bytes_in_flight(), 0);
+    }
+    #[test]
+    fn zero_window_stops_and_resumes_sending() {
+        let rto = Duration::from_secs(1);
+        let mut state = SendState::new(1000, 1000);
+
+        state.queue_data(&vec![42; 3000]);
+
+        let first = state.next_segment(1000, rto).unwrap();
+        assert_eq!(first.sequence_number, 1001);
+        assert_eq!(first.payload.len(), 1000);
+        assert_eq!(state.bytes_in_flight(), 1000);
+
+        assert!(state.process_ack(2001, 0, rto));
+
+        assert_eq!(state.available_window(), 0);
+        assert!(state.next_segment(1000, rto).is_none());
+        assert_eq!(state.buffered_bytes(), 2000);
+
+        assert!(state.process_ack(2001, 1000, rto));
+
+        let second = state.next_segment(1000, rto).unwrap();
+        assert_eq!(second.sequence_number, 2001);
+        assert_eq!(second.payload.len(), 1000);
+        assert_eq!(state.bytes_in_flight(), 1000);
+
+        assert!(state.process_ack(3001, 1000, rto));
+
+        let third = state.next_segment(1000, rto).unwrap();
+        assert_eq!(third.sequence_number, 3001);
+        assert_eq!(third.payload.len(), 1000);
+
+        assert!(state.process_ack(4001, 1000, rto));
+        assert_eq!(state.buffered_bytes(), 0);
+        assert_eq!(state.bytes_in_flight(), 0);
+    }
+    #[test]
+    fn lost_segment_is_retransmitted_and_acknowledged() {
+        let rto = Duration::from_millis(1);
+        let mut state = SendState::new(1000, 1000);
+
+        let data = b"ImportantTCPData";
+        state.queue_data(data);
+
+        // First transmission is lost.
+        let first = state.next_segment(1000, rto).unwrap();
+        assert_eq!(first.sequence_number, 1001);
+        assert_eq!(first.payload, data);
+
+        // No acknowledgment arrives.
+        std::thread::sleep(Duration::from_millis(5));
+
+        // Sender retransmits exactly the same bytes.
+        let retry = state.retransmission(1000, rto).unwrap();
+        assert_eq!(retry.sequence_number, first.sequence_number);
+        assert_eq!(retry.payload, first.payload);
+
+        // Retransmission must not advance snd_nxt.
+        assert_eq!(state.bytes_in_flight(), data.len() as u32);
+
+        // Receiver successfully receives the retry and ACKs it.
+        let ack = 1001 + data.len() as u32;
+        assert!(state.process_ack(ack, 1000, rto));
+
+        // All bytes are acknowledged.
+        assert_eq!(state.buffered_bytes(), 0);
+        assert_eq!(state.bytes_in_flight(), 0);
+
+        // No further retransmission is needed.
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(state.retransmission(1000, rto).is_none());
+    }
 }
