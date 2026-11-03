@@ -12,6 +12,7 @@ use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io;
 use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -22,6 +23,8 @@ const TCP_HEADER_LEN: usize = 20;
 const IP_HEADER_LEN: usize = 20;
 
 static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
+
+const STACK_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -40,7 +43,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Ok(tun) => tun,
             Err(e) => {
                 eprintln!("Error creating TUN: {}", e);
-                return Ok(());
+                return Err(e.into());
             }
         },
     );
@@ -76,12 +79,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    stdin_listener(manager).await?;
+    stdin_listener(Arc::clone(&tun), manager).await?;
 
     Ok(())
 }
 
 async fn stdin_listener(
+    tun: Arc<Tun>,
     manager: Arc<Mutex<TcpManager>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut stdin = FramedRead::new(io::stdin(), LinesCodec::new());
@@ -125,7 +129,7 @@ async fn stdin_listener(
                 }
             }
 
-            "send" => {
+            "s" | "send" => {
                 let socket_id: u32 = match arg1.parse() {
                     Ok(id) => id,
                     Err(_) => {
@@ -169,6 +173,75 @@ async fn stdin_listener(
                         eprintln!("No established connection for socket {}", socket_id);
                     }
                 }
+            }
+
+            "c" | "connect" => {
+                let remote_ip: Ipv4Addr = match arg1.parse() {
+                    Ok(ip) => ip,
+                    Err(_) => {
+                        eprintln!("Usage: connect <IP> <port>");
+                        continue;
+                    }
+                };
+
+                let remote_port: u16 = match arg2.parse() {
+                    Ok(port) if port > 0 => port,
+                    _ => {
+                        eprintln!("Usage: connect <IP> <port>");
+                        continue;
+                    }
+                };
+
+                let local_isn = rand::thread_rng().next_u32();
+
+                let key = {
+                    let mut state = manager.lock().unwrap();
+
+                    state.create_active(
+                        STACK_IP,
+                        remote_ip,
+                        remote_port,
+                        local_isn,
+                    )
+                };
+
+                let Some(key) = key else {
+                    eprintln!("No available local ports");
+                    continue;
+                };
+
+                // Send initial SYN packet.
+                if let Err(e) = send_tcp_packet(
+                    &tun,
+                    key.local_ip,
+                    key.remote_ip,
+                    key.local_port,
+                    key.remote_port,
+                    local_isn,
+                    0,
+                    true,
+                    false,
+                    65535,
+                    &[],
+                ).await {
+                    eprintln!("Failed to send SYN: {}", e);
+                    manager.lock().unwrap().remove_connection(&key);
+                    continue;
+                }
+
+                println!(
+                    "Connecting to {}:{} from port {}",
+                    remote_ip,
+                    remote_port,
+                    key.local_port
+                );
+
+                tokio::spawn(retry_active_syn(
+                    Arc::clone(&tun),
+                    Arc::clone(&manager),
+                    key,
+                    local_isn,
+                ));
             }
 
             "exit" => break,
@@ -370,6 +443,65 @@ async fn packet_listener(
             continue;
         }
 
+        // Handle SYN-ACK for an active connection.
+        if tcph.syn() && tcph.ack() {
+            let handshake = {
+                let mut state = manager.lock().unwrap();
+
+                state.connections.get_mut(&key).and_then(|conn| {
+                    if conn.receive_syn_ack(
+                        seq,
+                        ack_num,
+                        tcph.window_size(),
+                    ) {
+                        Some((
+                            true,
+                            conn.snd_nxt,
+                            conn.rcv_nxt,
+                            conn.receive_window,
+                        ))
+                    } else if conn.initiated_locally
+                        && conn.state == TcpState::Established
+                        && conn.client_isn == seq
+                        && ack_num == conn.server_isn.wrapping_add(1)
+                    {
+                        // Duplicate SYN-ACK: resend the final ACK.
+                        Some((
+                            false,
+                            conn.server_isn.wrapping_add(1),
+                            conn.rcv_nxt,
+                            conn.receive_window,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            };
+
+            if let Some((new_connection, next_seq, next_ack, window)) = handshake {
+                // Complete the handshake with ACK.
+                send_tcp_packet(
+                    &tun,
+                    local_ip,
+                    remote_ip,
+                    local_port,
+                    remote_port,
+                    next_seq,
+                    next_ack,
+                    false,
+                    true,
+                    window,
+                    &[],
+                ).await?;
+
+                if new_connection {
+                    start_connection_io(&tun, &manager, key)?;
+                }
+            }
+
+            continue;
+        }
+
         // Handle ACKs for pending or established connections.
         if tcph.ack() {
             let connection_info = {
@@ -411,97 +543,8 @@ async fn packet_listener(
                     continue;
                 }
 
-                let (event_tx, event_rx) = mpsc::channel(100);
-                let (segment_tx, mut segment_rx) = mpsc::channel::<OutgoingSegment>(100);
+                start_connection_io(&tun, &manager, key)?;
 
-                let send_state = SendState::new(server_isn, peer_window);
-
-                let socket_id = {
-                    let mut state = manager.lock().map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::Other,
-                            "TCP manager lock poisoned",
-                        )
-                    })?;
-
-                    state.establish(&key, event_tx)
-                };
-
-                if let Some(socket_id) = socket_id {
-                    println!(
-                        "Connection established: {}:{} <-> {}:{} (socket {})",
-                        local_ip,
-                        local_port,
-                        remote_ip,
-                        remote_port,
-                        socket_id,
-                    );
-
-                    tokio::spawn(sender_task(
-                        send_state,
-                        event_rx,
-                        segment_tx,
-                    ));
-
-                    let writer_tun = Arc::clone(&tun);
-                    let writer_manager = Arc::clone(&manager);
-                    let connection_key = key;
-
-                    tokio::spawn(async move {
-                        while let Some(segment) = segment_rx.recv().await {
-                            let (ack_number, window) = {
-                                let mut state = match writer_manager.lock() {
-                                    Ok(state) => state,
-                                    Err(_) => {
-                                        eprintln!("TCP manager lock poisoned in writer");
-                                        break;
-                                    }
-                                };
-
-                                match state.connections.get_mut(&connection_key) {
-                                    Some(connection) => {
-                                        // The end of this segment is the next sequence number
-                                        // after its payload.
-                                        let segment_end = segment
-                                            .sequence_number
-                                            .wrapping_add(segment.payload.len() as u32);
-
-                                        // Advance snd_nxt for new data, but never move it
-                                        // backwards when retransmitting an earlier segment.
-                                        if segment_end.wrapping_sub(connection.snd_nxt) < (1u32 << 31) {
-                                            connection.snd_nxt = segment_end;
-                                        }
-
-                                        (
-                                            connection.rcv_nxt,
-                                            connection.receive_window,
-                                        )
-                                    }
-                                    None => break,
-                                }
-                            };
-
-                            if let Err(e) = send_tcp_packet(
-                                &writer_tun,
-                                connection_key.local_ip,
-                                connection_key.remote_ip,
-                                connection_key.local_port,
-                                connection_key.remote_port,
-                                segment.sequence_number,
-                                ack_number,
-                                false,
-                                true,
-                                window,
-                                &segment.payload,
-                            )
-                                .await
-                            {
-                                eprintln!("Failed to transmit TCP data: {}", e);
-                                break;
-                            }
-                        }
-                    });
-                }
             } else if connection_state == TcpState::Established {
                 if let Some(event_tx) = existing_event_tx {
                     let _ = event_tx
@@ -584,6 +627,117 @@ async fn packet_listener(
         }
     }
 }
+
+fn start_connection_io(
+    tun: &Arc<Tun>,
+    manager: &Arc<Mutex<TcpManager>>,
+    key: ConnectionKey,
+) -> Result<(), io::Error> {
+    let (event_tx, event_rx) = mpsc::channel(100);
+    let (segment_tx, mut segment_rx) =
+        mpsc::channel::<OutgoingSegment>(100);
+
+    let (server_isn, peer_window, socket_id) = {
+        let mut state = manager.lock().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                "TCP manager lock poisoned",
+            )
+        })?;
+
+        let Some(conn) = state.connections.get(&key) else {
+            return Ok(());
+        };
+
+        let server_isn = conn.server_isn;
+        let peer_window = conn.peer_window;
+
+        let Some(socket_id) = state.establish(&key, event_tx) else {
+            return Ok(());
+        };
+
+        (server_isn, peer_window, socket_id)
+    };
+
+    let send_state = SendState::new(server_isn, peer_window);
+
+    println!(
+        "Connection established: {}:{} <-> {}:{} (socket {})",
+        key.local_ip,
+        key.local_port,
+        key.remote_ip,
+        key.remote_port,
+        socket_id,
+    );
+
+    tokio::spawn(sender_task(
+        send_state,
+        event_rx,
+        segment_tx,
+    ));
+
+    let writer_tun = Arc::clone(tun);
+    let writer_manager = Arc::clone(manager);
+    let connection_key = key;
+
+    tokio::spawn(async move {
+        while let Some(segment) = segment_rx.recv().await {
+            let (ack_number, window) = {
+                let mut state = match writer_manager.lock() {
+                    Ok(state) => state,
+                    Err(_) => {
+                        eprintln!("TCP manager lock poisoned in writer");
+                        break;
+                    }
+                };
+
+                match state.connections.get_mut(&connection_key) {
+                    Some(connection) => {
+                        // The end of this segment is the next sequence number
+                        // after its payload.
+                        let segment_end = segment
+                            .sequence_number
+                            .wrapping_add(segment.payload.len() as u32);
+
+                        // Advance snd_nxt for new data, but never move it
+                        // backwards when retransmitting an earlier segment.
+                        if segment_end.wrapping_sub(connection.snd_nxt) < (1u32 << 31) {
+                            connection.snd_nxt = segment_end;
+                        }
+
+                        (
+                            connection.rcv_nxt,
+                            connection.receive_window,
+                        )
+                    }
+                    None => break,
+                }
+            };
+
+            if let Err(e) = send_tcp_packet(
+                &writer_tun,
+                connection_key.local_ip,
+                connection_key.remote_ip,
+                connection_key.local_port,
+                connection_key.remote_port,
+                segment.sequence_number,
+                ack_number,
+                false,
+                true,
+                window,
+                &segment.payload,
+            )
+                .await
+            {
+                eprintln!("Failed to transmit TCP data: {}", e);
+                break;
+            }
+        }
+    });
+
+    Ok(())
+}
+
 
 async fn send_tcp_packet(
     tun: &Tun,
@@ -692,6 +846,65 @@ fn tcp_checksum_ipv4(
     pseudo.extend_from_slice(tcp_segment);
 
     internet_checksum(&pseudo)
+}
+
+async fn retry_active_syn(
+    tun: Arc<Tun>,
+    manager: Arc<Mutex<TcpManager>>,
+    key: ConnectionKey,
+    local_isn: u32,
+) {
+    const MAX_RETRIES: usize = 3;
+
+    for attempt in 0..=MAX_RETRIES {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let pending = {
+            let state = manager.lock().unwrap();
+
+            state.connections.get(&key).is_some_and(|conn| {
+                conn.state == TcpState::SynSent
+                    && conn.server_isn == local_isn
+            })
+        };
+
+        if !pending {
+            return;
+        }
+
+        if attempt == MAX_RETRIES {
+            let mut state = manager.lock().unwrap();
+
+            // Recheck while holding the lock.
+            if state.connections.get(&key).is_some_and(|conn| {
+                conn.state == TcpState::SynSent
+                    && conn.server_isn == local_isn
+            }) {
+                state.remove_connection(&key);
+                eprintln!("Connection timed out");
+            }
+
+            return;
+        }
+
+        // Retransmit the original SYN.
+        if let Err(e) = send_tcp_packet(
+            &tun,
+            key.local_ip,
+            key.remote_ip,
+            key.local_port,
+            key.remote_port,
+            local_isn,
+            0,
+            true,
+            false,
+            65535,
+            &[],
+        ).await {
+            eprintln!("SYN retransmission failed: {}", e);
+            return;
+        }
+    }
 }
 
 fn internet_checksum(bytes: &[u8]) -> u16 {

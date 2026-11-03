@@ -17,8 +17,16 @@ pub struct ConnectionKey {
 // Connection states needed for the passive handshake milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpState {
+    SynSent,
     SynReceived,
     Established,
+    FinWait1,
+    FinWait2,
+    Closing,
+    CloseWait,
+    LastAck,
+    TimeWait,
+    Closed,
 }
 
 // Information and sender channel associated with one connection.
@@ -36,6 +44,8 @@ pub struct Connection {
 
     // Used to send data or ACK events to this connection's sender task.
     pub event_tx: Option<mpsc::Sender<SendEvent>>,
+    pub initiated_locally: bool,
+    pub fin_seq: Option<u32>,
 }
 
 impl Connection {
@@ -56,7 +66,97 @@ impl Connection {
             state: TcpState::SynReceived,
             socket_id: None,
             event_tx: None,
+            initiated_locally: false,
+            fin_seq: None,
         }
+    }
+    // Create a connection when we initiate the handshake
+    pub fn new_active(key: ConnectionKey, local_isn: u32) -> Self {
+        Self {
+            key,
+            client_isn: 0,
+            server_isn: local_isn,
+            initiated_locally: true,
+            peer_window: 0,
+            rcv_nxt: 0,
+            snd_nxt: local_isn.wrapping_add(1),
+            receive_window: 65535,
+            state: TcpState::SynSent,
+            socket_id: None,
+            fin_seq: None,
+            event_tx: None,
+        }
+    }
+
+    // Handle a SYN-ACK received after our SYN
+    pub fn receive_syn_ack(
+        &mut self,
+        seq: u32,
+        ack: u32,
+        window: u16,
+    ) -> bool {
+        if self.state != TcpState::SynSent
+            || ack != self.server_isn.wrapping_add(1)
+        {
+            return false;
+        }
+
+        self.client_isn = seq;
+        self.rcv_nxt = seq.wrapping_add(1);
+        self.peer_window = window;
+        self.state = TcpState::SynReceived;
+
+        true
+    }
+
+    // Called when our program initiates a close
+    // FIN consumes one sequence number.
+    pub fn begin_close(&mut self) -> Option<u32> {
+        let next_state = match self.state {
+            TcpState::Established => TcpState::FinWait1,
+            TcpState::CloseWait => TcpState::LastAck,
+            _ => return None,
+        };
+
+        let fin_seq = self.snd_nxt;
+        self.snd_nxt = self.snd_nxt.wrapping_add(1);
+        self.fin_seq = Some(fin_seq);
+        self.state = next_state;
+
+        Some(fin_seq)
+    }
+
+    // Process acknowledgment of our FIN
+    pub fn acknowledge_fin(&mut self, ack: u32) -> bool {
+        if self.fin_seq.map(|seq| seq.wrapping_add(1)) != Some(ack) {
+            return false;
+        }
+
+        self.state = match self.state {
+            TcpState::FinWait1 => TcpState::FinWait2,
+            TcpState::Closing => TcpState::TimeWait,
+            TcpState::LastAck => TcpState::Closed,
+            _ => return false,
+        };
+
+        true
+    }
+
+    // Process an incoming FIN
+    pub fn receive_fin(&mut self, seq: u32) -> bool {
+        if seq != self.rcv_nxt {
+            return false;
+        }
+
+        self.state = match self.state {
+            TcpState::Established => TcpState::CloseWait,
+            TcpState::FinWait1 => TcpState::Closing,
+            TcpState::FinWait2 => TcpState::TimeWait,
+            _ => return false,
+        };
+
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        true
     }
 }
 
@@ -67,6 +167,7 @@ pub struct TcpManager {
     pub connections: HashMap<ConnectionKey, Connection>,
 
     next_socket_id: u32,
+    next_ephemeral_port: u16,
 }
 
 impl TcpManager {
@@ -75,12 +176,17 @@ impl TcpManager {
             listeners: HashSet::new(),
             connections: HashMap::new(),
             next_socket_id: 1,
+            next_ephemeral_port: 49152,
         }
     }
 
     // Register a listening port.
     pub fn register_listener(&mut self, port: u16) -> bool {
-        port != 0 && self.listeners.insert(port)
+        if port == 0 || self.connections.keys().any(|key| key.local_port == port)
+        {
+            return false;
+        }
+        self.listeners.insert(port)
     }
 
     // Check whether a port is listening for incoming connections.
@@ -159,6 +265,48 @@ impl TcpManager {
         key: &ConnectionKey,
     ) -> Option<Connection> {
         self.connections.remove(key)
+    }
+
+    pub fn create_active(
+        &mut self,
+        local_ip: Ipv4Addr,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+        local_isn: u32,
+    ) -> Option<ConnectionKey> {
+        if remote_port == 0 {
+            return None;
+        }
+
+        for _ in 0..16384 {
+            let port = self.next_ephemeral_port;
+
+            self.next_ephemeral_port = if port == 65535 {
+                49152
+            } else {
+                port + 1
+            };
+
+            if self.listeners.contains(&port)
+                || self.connections.keys().any(|key| key.local_port == port)
+            {
+                continue;
+            }
+
+            let key = ConnectionKey {
+                local_ip,
+                local_port: port,
+                remote_ip,
+                remote_port,
+            };
+
+            self.connections
+                .insert(key, Connection::new_active(key, local_isn));
+
+            return Some(key);
+        }
+
+        None
     }
 }
 
