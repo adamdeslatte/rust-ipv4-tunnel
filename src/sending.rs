@@ -270,4 +270,53 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         assert!(state.retransmission(1000, rto).is_none());
     }
+    #[test]
+    fn partial_ack_with_multiple_outstanding_segments() {
+        let rto = Duration::from_secs(1);
+        let mut state = SendState::new(1000, 2000);
+
+        let data: Vec<u8> = (0..3000)
+            .map(|i| (i % 256) as u8)
+            .collect();
+
+        state.queue_data(&data);
+
+        let first = state.next_segment(1000, rto).unwrap();
+        let second = state.next_segment(1000, rto).unwrap();
+
+        assert_eq!(first.sequence_number, 1001);
+        assert_eq!(first.payload, data[0..1000]);
+        assert_eq!(second.sequence_number, 2001);
+        assert_eq!(second.payload, data[1000..2000]);
+
+        assert_eq!(state.bytes_in_flight(), 2000);
+        assert!(state.next_segment(1000, rto).is_none());
+
+        assert!(state.process_ack(1501, 2000, rto));
+
+        assert_eq!(state.buffered_bytes(), 2500);
+        assert_eq!(state.bytes_in_flight(), 1500);
+        assert_eq!(state.available_window(), 500);
+
+        let third = state.next_segment(1000, rto).unwrap();
+
+        assert_eq!(third.sequence_number, 3001);
+        assert_eq!(third.payload, data[2000..2500]);
+        assert_eq!(state.bytes_in_flight(), 2000);
+
+        assert!(state.process_ack(3001, 2000, rto));
+
+        assert_eq!(state.buffered_bytes(), 1000);
+        assert_eq!(state.bytes_in_flight(), 500);
+
+        let fourth = state.next_segment(1000, rto).unwrap();
+
+        assert_eq!(fourth.sequence_number, 3501);
+        assert_eq!(fourth.payload, data[2500..3000]);
+
+        assert!(state.process_ack(4001, 2000, rto));
+
+        assert_eq!(state.buffered_bytes(), 0);
+        assert_eq!(state.bytes_in_flight(), 0);
+    }
 }
