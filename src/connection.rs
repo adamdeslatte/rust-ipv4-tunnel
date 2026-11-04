@@ -5,7 +5,6 @@ use tokio::sync::mpsc;
 
 use crate::sending::SendEvent;
 
-// Identifies one TCP connection by its four-tuple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionKey {
     pub local_ip: Ipv4Addr,
@@ -14,7 +13,6 @@ pub struct ConnectionKey {
     pub remote_port: u16,
 }
 
-// Connection states needed for the passive handshake milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpState {
     SynSent,
@@ -29,7 +27,6 @@ pub enum TcpState {
     Closed,
 }
 
-// Information and sender channel associated with one connection.
 #[derive(Debug)]
 pub struct Connection {
     pub key: ConnectionKey,
@@ -41,8 +38,6 @@ pub struct Connection {
     pub receive_window: u16,
     pub state: TcpState,
     pub socket_id: Option<u32>,
-
-    // Used to send data or ACK events to this connection's sender task.
     pub event_tx: Option<mpsc::Sender<SendEvent>>,
     pub initiated_locally: bool,
     pub fin_seq: Option<u32>,
@@ -70,7 +65,7 @@ impl Connection {
             fin_seq: None,
         }
     }
-    // Create a connection when we initiate the handshake
+
     pub fn new_active(key: ConnectionKey, local_isn: u32) -> Self {
         Self {
             key,
@@ -88,7 +83,6 @@ impl Connection {
         }
     }
 
-    // Handle a SYN-ACK received after our SYN
     pub fn receive_syn_ack(
         &mut self,
         seq: u32,
@@ -109,8 +103,8 @@ impl Connection {
         true
     }
 
-    // Called when our program initiates a close
-    // FIN consumes one sequence number.
+    // Begin local connection closure.
+    // The caller is responsible for coordinating FIN transmission.
     pub fn begin_close(&mut self) -> Option<u32> {
         let next_state = match self.state {
             TcpState::Established => TcpState::FinWait1,
@@ -126,29 +120,31 @@ impl Connection {
         Some(fin_seq)
     }
 
-    // Process acknowledgment of our FIN
+    // Process acknowledgment of our FIN.
     pub fn acknowledge_fin(&mut self, ack: u32) -> bool {
         if self.fin_seq.map(|seq| seq.wrapping_add(1)) != Some(ack) {
             return false;
         }
 
-        self.state = match self.state {
+        let next_state = match self.state {
             TcpState::FinWait1 => TcpState::FinWait2,
             TcpState::Closing => TcpState::TimeWait,
             TcpState::LastAck => TcpState::Closed,
             _ => return false,
         };
 
+        self.state = next_state;
         true
     }
 
-    // Process an incoming FIN
+    // Process an incoming FIN.
+    // Person 4 should coordinate use of this method with receive buffering.
     pub fn receive_fin(&mut self, seq: u32) -> bool {
         if seq != self.rcv_nxt {
             return false;
         }
 
-        self.state = match self.state {
+        let next_state = match self.state {
             TcpState::Established => TcpState::CloseWait,
             TcpState::FinWait1 => TcpState::Closing,
             TcpState::FinWait2 => TcpState::TimeWait,
@@ -156,16 +152,16 @@ impl Connection {
         };
 
         self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        self.state = next_state;
+
         true
     }
 }
 
-// Manages listening ports and individual TCP connections separately.
 #[derive(Debug, Default)]
 pub struct TcpManager {
     pub listeners: HashSet<u16>,
     pub connections: HashMap<ConnectionKey, Connection>,
-
     next_socket_id: u32,
     next_ephemeral_port: u16,
 }
@@ -180,21 +176,20 @@ impl TcpManager {
         }
     }
 
-    // Register a listening port.
     pub fn register_listener(&mut self, port: u16) -> bool {
-        if port == 0 || self.connections.keys().any(|key| key.local_port == port)
+        if port == 0
+            || self.connections.keys().any(|key| key.local_port == port)
         {
             return false;
         }
+
         self.listeners.insert(port)
     }
 
-    // Check whether a port is listening for incoming connections.
     pub fn is_listening(&self, port: u16) -> bool {
         self.listeners.contains(&port)
     }
 
-    // Find a connection using its complete four-tuple.
     pub fn get_connection(
         &self,
         key: &ConnectionKey,
@@ -202,7 +197,6 @@ impl TcpManager {
         self.connections.get(key)
     }
 
-    // Find a mutable connection using its four-tuple.
     pub fn get_connection_mut(
         &mut self,
         key: &ConnectionKey,
@@ -210,7 +204,6 @@ impl TcpManager {
         self.connections.get_mut(key)
     }
 
-    // Register a connection after receiving its initial SYN.
     pub fn insert_pending(&mut self, connection: Connection) -> bool {
         if !self.is_listening(connection.key.local_port) {
             return false;
@@ -224,9 +217,6 @@ impl TcpManager {
         true
     }
 
-    // Mark a handshake as established and attach its sender channel.
-    // The caller must validate the final ACK before calling this method.
-    // Returns the socket ID assigned to the connection.
     pub fn establish(
         &mut self,
         key: &ConnectionKey,
@@ -248,23 +238,77 @@ impl TcpManager {
         Some(socket_id)
     }
 
-    // Find an established connection by its REPL socket ID.
+    // Find a socket by ID throughout its closing lifecycle.
     pub fn get_by_socket_id(
         &self,
         socket_id: u32,
     ) -> Option<&Connection> {
         self.connections.values().find(|connection| {
             connection.socket_id == Some(socket_id)
-                && connection.state == TcpState::Established
+                && connection.state != TcpState::Closed
         })
     }
 
-    // Remove a connection by its four-tuple.
+    // Mutable version used when changing a socket's TCP state.
+    pub fn get_by_socket_id_mut(
+        &mut self,
+        socket_id: u32,
+    ) -> Option<&mut Connection> {
+        self.connections.values_mut().find(|connection| {
+            connection.socket_id == Some(socket_id)
+                && connection.state != TcpState::Closed
+        })
+    }
+
+    // Return all sockets that have not reached the Closed state.
+    pub fn active_socket_ids(&self) -> Vec<u32> {
+        self.connections
+            .values()
+            .filter_map(|connection| {
+                if connection.state != TcpState::Closed {
+                    connection.socket_id
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    // Remove a connection using its complete four-tuple.
     pub fn remove_connection(
         &mut self,
         key: &ConnectionKey,
     ) -> Option<Connection> {
         self.connections.remove(key)
+    }
+
+    // Remove a connection using its REPL socket ID.
+    pub fn remove_by_socket_id(
+        &mut self,
+        socket_id: u32,
+    ) -> Option<Connection> {
+        let key = self
+            .connections
+            .iter()
+            .find_map(|(key, connection)| {
+                if connection.socket_id == Some(socket_id) {
+                    Some(*key)
+                } else {
+                    None
+                }
+            })?;
+
+        self.connections.remove(&key)
+    }
+
+    // Remove connections that have reached the Closed state.
+    pub fn cleanup_closed_connections(&mut self) -> usize {
+        let before = self.connections.len();
+
+        self.connections
+            .retain(|_, connection| connection.state != TcpState::Closed);
+
+        before - self.connections.len()
     }
 
     pub fn create_active(
@@ -310,7 +354,6 @@ impl TcpManager {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,12 +369,7 @@ mod tests {
     }
 
     fn make_connection(key: ConnectionKey) -> Connection {
-        Connection::new_pending(
-            key,
-            1000,
-            2000,
-            65535,
-        )
+        Connection::new_pending(key, 1000, 2000, 65535)
     }
 
     #[test]
@@ -417,5 +455,88 @@ mod tests {
         assert!(!manager.register_listener(8080));
         assert!(manager.is_listening(8080));
     }
-}
 
+    #[test]
+    fn socket_remains_accessible_after_close_begins() {
+        let mut manager = TcpManager::new();
+        assert!(manager.register_listener(8080));
+
+        let key = make_key(50000);
+        assert!(manager.insert_pending(make_connection(key)));
+
+        let (event_tx, _event_rx) = mpsc::channel(1);
+
+        let socket_id = manager
+            .establish(&key, event_tx)
+            .expect("connection should establish");
+
+        {
+            let connection = manager
+                .get_by_socket_id_mut(socket_id)
+                .expect("socket should be accessible");
+
+            assert_eq!(connection.state, TcpState::Established);
+
+            let fin_seq = connection
+                .begin_close()
+                .expect("close should begin");
+
+            assert_eq!(connection.state, TcpState::FinWait1);
+            assert_eq!(connection.fin_seq, Some(fin_seq));
+        }
+
+        assert!(manager.get_by_socket_id(socket_id).is_some());
+    }
+
+    #[test]
+    fn closing_one_socket_does_not_remove_another() {
+        let mut manager = TcpManager::new();
+        assert!(manager.register_listener(8080));
+
+        let first_key = make_key(50000);
+        let second_key = make_key(50001);
+
+        assert!(manager.insert_pending(make_connection(first_key)));
+        assert!(manager.insert_pending(make_connection(second_key)));
+
+        let (first_tx, _first_rx) = mpsc::channel(1);
+        let (second_tx, _second_rx) = mpsc::channel(1);
+
+        let first_id = manager.establish(&first_key, first_tx).unwrap();
+        let second_id = manager.establish(&second_key, second_tx).unwrap();
+
+        {
+            let connection = manager.get_by_socket_id_mut(first_id).unwrap();
+            connection.begin_close().unwrap();
+        }
+
+        assert!(manager.get_by_socket_id(first_id).is_some());
+        assert!(manager.get_by_socket_id(second_id).is_some());
+
+        manager.remove_by_socket_id(first_id);
+
+        assert!(manager.get_by_socket_id(first_id).is_none());
+        assert!(manager.get_by_socket_id(second_id).is_some());
+    }
+
+    #[test]
+    fn closed_connections_are_cleaned_up() {
+        let mut manager = TcpManager::new();
+        assert!(manager.register_listener(8080));
+
+        let key = make_key(50000);
+        assert!(manager.insert_pending(make_connection(key)));
+
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let socket_id = manager.establish(&key, event_tx).unwrap();
+
+        manager
+            .get_by_socket_id_mut(socket_id)
+            .unwrap()
+            .state = TcpState::Closed;
+
+        assert_eq!(manager.cleanup_closed_connections(), 1);
+        assert!(manager.get_by_socket_id(socket_id).is_none());
+        assert!(manager.connections.is_empty());
+    }
+}

@@ -1,3 +1,4 @@
+
 mod connection;
 mod sending;
 
@@ -153,13 +154,18 @@ async fn stdin_listener(
 
                     state
                         .get_by_socket_id(socket_id)
+                        .filter(|connection| {
+                            connection.state == TcpState::Established
+                        })
                         .and_then(|connection| connection.event_tx.clone())
                 };
 
                 match event_tx {
                     Some(tx) => {
                         if tx
-                            .send(SendEvent::QueueData(arg2.as_bytes().to_vec()))
+                            .send(SendEvent::QueueData(
+                                arg2.as_bytes().to_vec(),
+                            ))
                             .await
                             .is_err()
                         {
@@ -170,7 +176,10 @@ async fn stdin_listener(
                         }
                     }
                     None => {
-                        eprintln!("No established connection for socket {}", socket_id);
+                        eprintln!(
+                            "No established connection for socket {}",
+                            socket_id
+                        );
                     }
                 }
             }
@@ -223,7 +232,9 @@ async fn stdin_listener(
                     false,
                     65535,
                     &[],
-                ).await {
+                )
+                    .await
+                {
                     eprintln!("Failed to send SYN: {}", e);
                     manager.lock().unwrap().remove_connection(&key);
                     continue;
@@ -244,13 +255,108 @@ async fn stdin_listener(
                 ));
             }
 
-            "exit" => break,
+            "close" => {
+                let socket_id: u32 = match arg1.parse() {
+                    Ok(id) => id,
+                    Err(_) => {
+                        eprintln!("Usage: close <socket_id>");
+                        continue;
+                    }
+                };
+
+                let result = {
+                    let mut state = manager.lock().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::Other,
+                            "TCP manager lock poisoned",
+                        )
+                    })?;
+
+                    match state.get_by_socket_id_mut(socket_id) {
+                        Some(connection) => connection.begin_close(),
+                        None => None,
+                    }
+                };
+
+                match result {
+                    Some(fin_seq) => {
+                        println!(
+                            "Socket {} entered closing state (FIN sequence {}).",
+                            socket_id,
+                            fin_seq
+                        );
+
+                        println!(
+                            "FIN transmission is not yet integrated."
+                        );
+                    }
+                    None => {
+                        eprintln!(
+                            "Socket {} does not exist or cannot be closed in its current state.",
+                            socket_id
+                        );
+                    }
+                }
+            }
+
+            "exit" => {
+                let (socket_ids, closing_count) = {
+                    let mut state = manager.lock().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::Other,
+                            "TCP manager lock poisoned",
+                        )
+                    })?;
+
+                    let socket_ids = state.active_socket_ids();
+
+                    let mut closing_count = 0;
+
+                    for socket_id in &socket_ids {
+                        if let Some(connection) =
+                            state.get_by_socket_id_mut(*socket_id)
+                        {
+                            if connection.begin_close().is_some() {
+                                closing_count += 1;
+                            }
+                        }
+                    }
+
+                    (socket_ids, closing_count)
+                };
+
+                if socket_ids.is_empty() {
+                    println!("No active connections. Exiting.");
+                    break;
+                }
+
+                println!(
+                    "Found {} active socket(s).",
+                    socket_ids.len()
+                );
+
+                println!(
+                    "Initiated local closure for {} socket(s).",
+                    closing_count
+                );
+
+                println!(
+                    "Graceful shutdown is not yet integrated. \
+                     FIN transmission and acknowledgment handling \
+                     must be implemented before exiting safely."
+                );
+
+                continue;
+            }
 
             "" => continue,
 
             _ => {
                 eprintln!("Unknown command: {}", command);
-                eprintln!("Available commands: accept <port>, send <socket_id> <data>, exit");
+                eprintln!(
+                    "Available commands: accept <port>, connect <IP> <port>, \
+                     send <socket_id> <data>, close <socket_id>, exit"
+                );
             }
         }
     }
@@ -277,7 +383,10 @@ async fn packet_listener(
             6 => continue,
             4 => {}
             version => {
-                eprintln!("Ignoring packet with unknown IP version: {}", version);
+                eprintln!(
+                    "Ignoring packet with unknown IP version: {}",
+                    version
+                );
                 continue;
             }
         }
@@ -285,7 +394,10 @@ async fn packet_listener(
         let iph = match etherparse::Ipv4HeaderSlice::from_slice(&buf[..nbytes]) {
             Ok(header) => header,
             Err(e) => {
-                eprintln!("An error occurred while parsing IP packet: {:?}", e);
+                eprintln!(
+                    "An error occurred while parsing IP packet: {:?}",
+                    e
+                );
                 continue;
             }
         };
@@ -317,7 +429,10 @@ async fn packet_listener(
         ) {
             Ok(header) => header,
             Err(e) => {
-                eprintln!("An error occurred while parsing TCP packet: {:?}", e);
+                eprintln!(
+                    "An error occurred while parsing TCP packet: {:?}",
+                    e
+                );
                 continue;
             }
         };
@@ -492,7 +607,8 @@ async fn packet_listener(
                     true,
                     window,
                     &[],
-                ).await?;
+                )
+                    .await?;
 
                 if new_connection {
                     start_connection_io(&tun, &manager, key)?;
@@ -591,16 +707,6 @@ async fn packet_listener(
             };
 
             if let Some((server_seq, ack_number, window, accepted)) = receive_info {
-                /*
-                eprintln!(
-                    "RECEIVE DEBUG: seq={}, ack_expected={}, payload_len={}, accepted={}",
-                    seq,
-                    ack_number,
-                    payload.len(),
-                    accepted
-                );
-                */
-
                 if accepted {
                     use std::io::Write;
                     print!("{}", String::from_utf8_lossy(&payload));
@@ -693,14 +799,10 @@ fn start_connection_io(
 
                 match state.connections.get_mut(&connection_key) {
                     Some(connection) => {
-                        // The end of this segment is the next sequence number
-                        // after its payload.
                         let segment_end = segment
                             .sequence_number
                             .wrapping_add(segment.payload.len() as u32);
 
-                        // Advance snd_nxt for new data, but never move it
-                        // backwards when retransmitting an earlier segment.
                         if segment_end.wrapping_sub(connection.snd_nxt) < (1u32 << 31) {
                             connection.snd_nxt = segment_end;
                         }
@@ -737,7 +839,6 @@ fn start_connection_io(
 
     Ok(())
 }
-
 
 async fn send_tcp_packet(
     tun: &Tun,
@@ -875,7 +976,6 @@ async fn retry_active_syn(
         if attempt == MAX_RETRIES {
             let mut state = manager.lock().unwrap();
 
-            // Recheck while holding the lock.
             if state.connections.get(&key).is_some_and(|conn| {
                 conn.state == TcpState::SynSent
                     && conn.server_isn == local_isn
@@ -900,7 +1000,9 @@ async fn retry_active_syn(
             false,
             65535,
             &[],
-        ).await {
+        )
+            .await
+        {
             eprintln!("SYN retransmission failed: {}", e);
             return;
         }
