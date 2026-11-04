@@ -238,8 +238,19 @@ Be prepared to discuss with me any roadblocks you've faced, and your plan for co
 ## Questions
 
 - What port number(s) cannot be bound?
+- - Ports that are already in use by another application or connection cannot be bound again by our program. Additionally, ports below 1024 are considered privileged ports on Linux and generally require administrator permissions to bind. Our implementation also reserves certain ports for its own use, such as ports already registered as listening sockets.
 - What is a TUN interface? What exactly does it do?
+- - A TUN (network TUNnel) interface is a virtual network interface that operates at the IP layer (Layer 3) of the network stack. Unlike a physical network interface, a TUN interface does not transmit data directly over a physical network. Instead, it allows an application to send and receive raw IP packets through a virtual interface provided by the operating system.
+
+In our project, the TUN interface acts as the connection between our user-space TCP implementation and the operating system's networking stack. Our program reads incoming IP packets from the TUN interface, processes their TCP headers and payloads, and constructs outgoing IP packets to send back through the interface. This allows us to implement TCP functionality ourselves rather than relying on the operating system's built-in TCP implementation.
 - Suppose you want to have two streams of communication with one client. One stream will have small amounts of extremely important data. The other stream will have large amounts of less-important data. If we send both of these streams across one TCP connection, and we experience network congestion, we could have _head-of-line blocking_. Search in your textbook and define this term. Then, propose some solutions to mitigate or avoid head-of-line blocking.
+-- Head-of-line blocking occurs when a delayed or lost packet prevents subsequent packets from being delivered, even if they have already arrived. In TCP, this happens because data must be delivered in order. 
+- - Possible solutions include:
+- - - Separate TCP connections: Keep important and less-important data on different connections.
+- - - UDP: Avoid TCP's guaranteed in-order delivery when reliability is not required.
+- - - QUIC: Use independent streams so packet loss in one stream does not necessarily block others.
+  For our scenario, separate TCP connections or QUIC would help ensure important messages aren't delayed by less-important data.
+
 
 ## What to submit
 - Push your working code to the main branch of your team's GitHub Repository before the deadline
