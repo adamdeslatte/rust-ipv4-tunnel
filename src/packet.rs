@@ -1,20 +1,23 @@
-use crate::connection::{Connection, ConnectionKey, TcpManager, TcpState};
-use crate::sending::{sender_task, OutgoingSegment, SendEvent, SendState};
+use crate::connection::{
+    lock, Connection, ConnectionKey, SharedConnection, SharedManager, TcpState,
+};
+use crate::sending::{sender_task, OutgoingSegment, SendEvent, SendState, INITIAL_RTO};
 use etherparse::{Ipv4HeaderSlice, TcpHeaderSlice};
 use rand::RngCore;
-use std::error::Error;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::io;
+use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::time;
 use tokio_tun::Tun;
 
-const TCP_PROTOCOL: u8 = 6;
-const TCP_HEADER_LEN: usize = 20;
 const IP_HEADER_LEN: usize = 20;
+const TCP_HEADER_LEN: usize = 20;
+const TCP_PROTOCOL: u8 = 6;
+const SEND_MSS: u16 = 1000;
+const SYN_RETRIES: usize = 3;
+const SEGMENT_QUEUE_SIZE: usize = 100;
 static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
 
 /// Return just the IPv4 payload, using the length and checksum from the header.
@@ -41,411 +44,356 @@ pub fn tcp_header<'a>(
     TcpHeaderSlice::from_slice(bytes).ok()
 }
 
-/// Process a validated TCP packet.
+/// Handle SYN, ACK, and FIN for the socket identified by this packet.
 pub async fn handle_tcp(
     tun: &Arc<Tun>,
-    manager: &Arc<Mutex<TcpManager>>,
+    manager: &SharedManager,
     key: ConnectionKey,
-    tcph: TcpHeaderSlice<'_>,
+    tcp: TcpHeaderSlice<'_>,
     payload: &[u8],
-) -> Result<(), Box<dyn Error>> {
-    let ConnectionKey {
-        local_ip,
-        local_port,
-        remote_ip,
-        remote_port,
-    } = key;
-    let seq = tcph.sequence_number();
-    let ack_num = tcph.acknowledgment_number();
+) -> io::Result<()> {
+    if tcp.rst() || (tcp.syn() && tcp.fin()) || key.local_port == 0 || key.remote_port == 0 {
+        return Ok(());
+    }
+    let existing = lock(manager)?.get_connection(&key);
+    let seq = tcp.sequence_number();
+    let ack = tcp.acknowledgment_number();
 
-    // Handle an incoming SYN.
-    if tcph.syn() && !tcph.ack() {
-        let existing = {
-            let state = manager
-                .lock()
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "TCP manager lock poisoned"))?;
+    // An initial SYN creates a pending connection only on a listening port.
+    if tcp.syn() && !tcp.ack() {
+        if let Some(connection) = existing {
+            let retry = {
+                let state = lock(&connection)?;
+                let retry = state.state == TcpState::SynReceived && state.client_isn == seq;
+                retry
+            };
+            if retry {
+                send_handshake(tun, &connection).await?;
+            }
+        } else {
+            let pending =
+                Connection::new_pending(key, seq, rand::thread_rng().next_u32(), tcp.window_size());
+            let connection = lock(manager)?.insert_pending(pending);
+            if let Some(connection) = connection {
+                start_handshake(tun, manager, &connection).await?;
+            }
+        }
+        return Ok(());
+    }
 
-            state.connections.get(&key).map(|connection| {
-                (
-                    connection.state,
-                    connection.client_isn,
-                    connection.server_isn,
+    let Some(connection) = existing else {
+        return Ok(());
+    };
+    if !tcp.ack() {
+        return Ok(());
+    }
+
+    if tcp.syn() {
+        // A duplicate SYN-ACK means the final ACK may need to be sent again.
+        let reply = {
+            let mut state = lock(&connection)?;
+            if state.receive_syn_ack(seq, ack, tcp.window_size()) {
+                Some((
+                    true,
+                    state.snd_nxt,
+                    state.rcv_nxt,
+                    state.advertised_receive_window(),
+                ))
+            } else if state.initiated_locally
+                && state.event_tx.is_some()
+                && matches!(
+                    state.state,
+                    TcpState::Established
+                        | TcpState::CloseWait
+                        | TcpState::FinWait1
+                        | TcpState::FinWait2
                 )
-            })
-        };
-
-        // Retransmit SYN-ACK if the client repeats its SYN.
-        if let Some((connection_state, client_isn, server_isn)) = existing {
-            if connection_state == TcpState::SynReceived && client_isn == seq {
-                send_tcp_packet(
-                    tun,
-                    local_ip,
-                    remote_ip,
-                    local_port,
-                    remote_port,
-                    server_isn,
-                    client_isn.wrapping_add(1),
-                    true,
-                    true,
+                && state.client_isn == seq
+                && ack == state.server_isn.wrapping_add(1)
+            {
+                Some((
                     false,
-                    65535,
-                    &[],
-                )
-                    .await?;
+                    state.server_isn.wrapping_add(1),
+                    state.rcv_nxt,
+                    state.advertised_receive_window(),
+                ))
+            } else {
+                None
             }
-
-            return Ok(());
-        }
-
-        let server_isn = rand::thread_rng().next_u32();
-
-        let connection = Connection::new_pending(key, seq, server_isn, tcph.window_size());
-
-        let listening = {
-            let mut state = manager
-                .lock()
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "TCP manager lock poisoned"))?;
-
-            state.insert_pending(connection)
         };
-
-        if listening {
-            eprintln!(
-                "Received SYN from {}:{}; sending SYN-ACK",
-                remote_ip, remote_port
-            );
-
-            send_tcp_packet(
-                &tun,
-                local_ip,
-                remote_ip,
-                local_port,
-                remote_port,
-                server_isn,
-                seq.wrapping_add(1),
-                true,
-                true,
-                false,
-                65535,
-                &[],
-            )
-                .await?;
+        if let Some((establish, seq, ack, window)) = reply {
+            send_ack(tun, key, seq, ack, window).await?;
+            if establish {
+                start_connection_io(tun, manager, &connection)?;
+            }
         }
-
         return Ok(());
     }
 
-    // Handle SYN-ACK for an active connection.
-    if tcph.syn() && tcph.ack() {
-        let handshake = {
-            let mut state = manager.lock().unwrap();
-
-            state.connections.get_mut(&key).and_then(|conn| {
-                if conn.receive_syn_ack(seq, ack_num, tcph.window_size()) {
-                    Some((
-                        true,
-                        conn.snd_nxt,
-                        conn.rcv_nxt,
-                        conn.advertised_receive_window(),
-                    ))
-                } else if conn.initiated_locally
-                    && conn.state == TcpState::Established
-                    && conn.client_isn == seq
-                    && ack_num == conn.server_isn.wrapping_add(1)
-                {
-                    // Duplicate SYN-ACK: resend the final ACK.
-                    Some((
-                        false,
-                        conn.server_isn.wrapping_add(1),
-                        conn.rcv_nxt,
-                        conn.advertised_receive_window(),
-                    ))
-                } else {
-                    None
+    let pending = {
+        let mut state = lock(&connection)?;
+        match state.state {
+            TcpState::SynSent | TcpState::Closed => return Ok(()),
+            TcpState::SynReceived => {
+                if seq != state.rcv_nxt || ack != state.snd_nxt {
+                    return Ok(());
                 }
-            })
-        };
-
-        if let Some((new_connection, next_seq, next_ack, window)) = handshake {
-            send_tcp_packet(
-                &tun,
-                local_ip,
-                remote_ip,
-                local_port,
-                remote_port,
-                next_seq,
-                next_ack,
-                false,
-                true,
-                false,
-                window,
-                &[],
-            )
-                .await?;
-
-            if new_connection {
-                start_connection_io(tun, manager, key)?;
+                state.peer_window = tcp.window_size();
+                true
             }
+            _ => false,
         }
-
-        return Ok(());
+    };
+    if pending {
+        start_connection_io(tun, manager, &connection)?;
     }
 
-    // Handle ACKs for pending, established, and closing connections.
-    if tcph.ack() {
-        let connection_info = {
-            let mut state = manager
-                .lock()
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "TCP manager lock poisoned"))?;
-
-            let mut cleanup_needed = false;
-
-            let info = state.connections.get_mut(&key).map(|connection| {
-                connection.peer_window = tcph.window_size();
-
-                let _fin_was_acknowledged = connection.acknowledge_fin(ack_num);
-
-                cleanup_needed = connection.state == TcpState::Closed;
-
-                (
-                    connection.state,
-                    connection.client_isn,
-                    connection.server_isn,
-                    connection.event_tx.clone(),
-                )
-            });
-
-            if cleanup_needed {
-                state.cleanup_closed_connections();
+    let (delivered, reply, peer_closed, new_state) = {
+        let mut state = lock(&connection)?;
+        let previous = state.state;
+        let fin_seq = seq.wrapping_add(payload.len() as u32);
+        let duplicate_fin =
+            tcp.fin() && !state.receive_open() && fin_seq == state.rcv_nxt.wrapping_sub(1);
+        let mut delivered = Vec::new();
+        let mut peer_closed = false;
+        let reply = match previous {
+            TcpState::SynSent | TcpState::SynReceived | TcpState::Closed => false,
+            TcpState::TimeWait => duplicate_fin,
+            _ => {
+                let window = u32::from(state.advertised_receive_window());
+                let length = payload.len() as u32 + u32::from(tcp.fin());
+                let acceptable = if window == 0 {
+                    length == 0 && seq == state.rcv_nxt
+                } else {
+                    seq.wrapping_sub(state.rcv_nxt) < window
+                        || state.rcv_nxt.wrapping_sub(seq) < length
+                };
+                let ack_ahead = (ack.wrapping_sub(state.snd_nxt) as i32) > 0;
+                if (!acceptable && !duplicate_fin) || ack_ahead {
+                    true
+                } else {
+                    state.acknowledge_fin(ack);
+                    if let Some(tx) = &state.event_tx {
+                        let _ = tx.send(SendEvent::AckReceived {
+                            sequence_number: seq,
+                            ack_number: ack,
+                            advertised_window: tcp.window_size(),
+                        });
+                    }
+                    if state.receive_open() {
+                        if tcp.fin() {
+                            state.queue_fin(fin_seq);
+                        }
+                        delivered = state.receive_data(seq, payload);
+                        peer_closed = state.consume_ready_fin();
+                    }
+                    tcp.fin() || !payload.is_empty()
+                }
             }
-
-            info
         };
+        (
+            delivered,
+            reply.then(|| {
+                (
+                    state.snd_nxt,
+                    state.rcv_nxt,
+                    state.advertised_receive_window(),
+                )
+            }),
+            peer_closed,
+            state.state,
+        )
+    };
 
-        let Some((connection_state, client_isn, server_isn, event_tx)) = connection_info else {
-            return Ok(());
+    if !delivered.is_empty() {
+        // TCP may split a multibyte character across segments.
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&delivered)?;
+        stdout.flush()?;
+    }
+    if let Some((seq, ack, window)) = reply {
+        send_ack(tun, key, seq, ack, window).await?;
+    }
+    if peer_closed {
+        eprintln!(
+            "Received FIN from {}:{}; connection state is now {:?}.",
+            key.remote_ip, key.remote_port, new_state
+        );
+    }
+    if new_state == TcpState::Closed {
+        lock(manager)?.remove_connection(&key, &connection)?;
+    }
+    Ok(())
+}
+
+/// Send the first SYN or SYN-ACK and start its retry timer.
+pub async fn start_handshake(
+    tun: &Arc<Tun>,
+    manager: &SharedManager,
+    connection: &SharedConnection,
+) -> io::Result<()> {
+    if let Err(error) = send_handshake(tun, connection).await {
+        let key = lock(connection)?.key;
+        lock(manager)?.remove_connection(&key, connection)?;
+        return Err(error);
+    }
+    if !lock(connection)?.initiated_locally {
+        return Ok(());
+    }
+    let (tun, manager, connection) = (tun.clone(), manager.clone(), connection.clone());
+    tokio::spawn(async move {
+        if let Err(error) = retry_handshake(&tun, &manager, &connection).await {
+            eprintln!("TCP handshake failed: {}", error);
+        }
+    });
+    Ok(())
+}
+
+async fn send_handshake(tun: &Tun, connection: &SharedConnection) -> io::Result<()> {
+    let (key, seq, ack, window) = {
+        let state = lock(connection)?;
+        let ack = match state.state {
+            TcpState::SynSent => None,
+            TcpState::SynReceived => Some(state.rcv_nxt),
+            _ => return Ok(()),
         };
+        (
+            state.key,
+            state.server_isn,
+            ack,
+            state.advertised_receive_window(),
+        )
+    };
+    let flags = TcpFlags {
+        syn: true,
+        fin: false,
+    };
+    send_tcp_packet(tun, key, seq, ack, window, flags, &[]).await
+}
 
-        if connection_state == TcpState::SynReceived {
-            let valid_ack =
-                ack_num == server_isn.wrapping_add(1) && seq == client_isn.wrapping_add(1);
-
-            if !valid_ack {
+/// Retry the SYN for an active handshake.
+async fn retry_handshake(
+    tun: &Tun,
+    manager: &SharedManager,
+    connection: &SharedConnection,
+) -> io::Result<()> {
+    let (stop, done) = {
+        let state = lock(connection)?;
+        (state.stop.clone(), state.handshake_done.clone())
+    };
+    for attempt in 0..=SYN_RETRIES {
+        tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            _ = done.cancelled() => return Ok(()),
+            _ = time::sleep(INITIAL_RTO) => {}
+        }
+        let expired = {
+            let mut state = lock(connection)?;
+            if !matches!(state.state, TcpState::SynSent | TcpState::SynReceived)
+                || done.is_cancelled()
+            {
                 return Ok(());
             }
-
-            start_connection_io(tun, manager, key)?;
-        } else if let Some(event_tx) = event_tx {
-            // Forward ACKs to the sender. Its own sequence validation
-            // prevents a FIN acknowledgment from freeing data bytes.
-            let _ = event_tx
-                .send(SendEvent::AckReceived {
-                    ack_number: ack_num,
-                    advertised_window: tcph.window_size(),
-                })
-                .await;
-        }
-    }
-
-    // Handle payload and FIN together. The FIN sequence number comes
-    // immediately after this segment's payload.
-    if !payload.is_empty() || tcph.fin() {
-        let receive_result = {
-            let mut state = manager
-                .lock()
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "TCP manager lock poisoned"))?;
-
-            state.connections.get_mut(&key).map(|connection| {
-                let receive_open = tcph.ack()
-                    && matches!(
-                        connection.state,
-                        TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
-                    );
-                let delivered = if receive_open {
-                    connection.receive_data(seq, payload)
-                } else {
-                    Vec::new()
-                };
-                if receive_open && tcph.fin() {
-                    connection.queue_fin(seq.wrapping_add(payload.len() as u32));
-                }
-                let fin_consumed = receive_open && connection.consume_ready_fin();
-
-                (
-                    delivered,
-                    connection.snd_nxt,
-                    connection.rcv_nxt,
-                    connection.advertised_receive_window(),
-                    fin_consumed,
-                    connection.state,
-                )
-            })
+            if attempt == SYN_RETRIES {
+                state.state = TcpState::Closed;
+                Some(state.key)
+            } else {
+                None
+            }
         };
-
-        if let Some((delivered, server_seq, ack_number, window, fin_consumed, new_state)) =
-            receive_result
-        {
-            if !delivered.is_empty() {
-                // TCP may split a multibyte character across segments.
-                let mut stdout = std::io::stdout().lock();
-                stdout.write_all(&delivered)?;
-                stdout.flush()?;
-            }
-
-            if fin_consumed {
-                eprintln!(
-                    "\nReceived FIN from {}:{}; connection state is now {:?}.",
-                    remote_ip, remote_port, new_state
-                );
-            }
-
-            // ACK every data/FIN segment, including duplicates and
-            // out-of-order segments. rcv_nxt is the cumulative ACK.
-            send_tcp_packet(
-                &tun,
-                local_ip,
-                remote_ip,
-                local_port,
-                remote_port,
-                server_seq,
-                ack_number,
-                false,
-                true,
-                false,
-                window,
-                &[],
-            )
-                .await?;
+        if let Some(key) = expired {
+            lock(manager)?.remove_connection(&key, connection)?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{}:{} timed out", key.remote_ip, key.remote_port),
+            ));
+        }
+        if let Err(error) = send_handshake(tun, connection).await {
+            let key = lock(connection)?.key;
+            lock(manager)?.remove_connection(&key, connection)?;
+            return Err(error);
         }
     }
     Ok(())
 }
 
+/// Start the existing sender and writer pair after the three-way handshake.
 fn start_connection_io(
     tun: &Arc<Tun>,
-    manager: &Arc<Mutex<TcpManager>>,
-    key: ConnectionKey,
-) -> Result<(), io::Error> {
-    let (event_tx, event_rx) = mpsc::channel(100);
-    let (segment_tx, mut segment_rx) = mpsc::channel::<OutgoingSegment>(100);
-
-    let (server_isn, peer_window, socket_id) = {
-        let mut state = manager
-            .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "TCP manager lock poisoned"))?;
-
-        let Some(conn) = state.connections.get(&key) else {
-            return Ok(());
-        };
-
-        let server_isn = conn.server_isn;
-        let peer_window = conn.peer_window;
-
-        let Some(socket_id) = state.establish(&key, event_tx) else {
-            return Ok(());
-        };
-
-        (server_isn, peer_window, socket_id)
+    manager: &SharedManager,
+    connection: &SharedConnection,
+) -> io::Result<()> {
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (segment_tx, mut segment_rx) = mpsc::channel::<OutgoingSegment>(SEGMENT_QUEUE_SIZE);
+    let (key, send_state, stop) = {
+        let state = lock(connection)?;
+        let send_state = SendState::new(
+            state.server_isn,
+            state.peer_window,
+            state.rcv_nxt.wrapping_sub(1),
+            SEND_MSS,
+        );
+        (state.key, send_state, state.stop.clone())
     };
-
-    let send_state = SendState::new(server_isn, peer_window);
-
+    let Some(socket_id) = lock(manager)?.establish(&key, event_tx)? else {
+        return Ok(());
+    };
     eprintln!(
         "Connection established: {}:{} <-> {}:{} (socket {})",
-        key.local_ip, key.local_port, key.remote_ip, key.remote_port, socket_id,
+        key.local_ip, key.local_port, key.remote_ip, key.remote_port, socket_id
     );
 
-    tokio::spawn(sender_task(send_state, event_rx, segment_tx));
-
-    let writer_tun = Arc::clone(tun);
-    let writer_manager = Arc::clone(manager);
-    let connection_key = key;
-
+    let (sender_manager, sender_connection, sender_stop) =
+        (manager.clone(), connection.clone(), stop.clone());
     tokio::spawn(async move {
-        while let Some(segment) = segment_rx.recv().await {
-            let (ack_number, window) = {
-                let mut state = match writer_manager.lock() {
-                    Ok(state) => state,
-                    Err(_) => {
-                        eprintln!("TCP manager lock poisoned in writer");
-                        break;
+        tokio::select! {
+            _ = sender_stop.cancelled() => {}
+            result = sender_task(send_state, event_rx, segment_tx) => {
+                if let Err(error) = result {
+                    eprintln!("{}:{}: {}", key.remote_ip, key.remote_port, error);
+                    if let Ok(mut manager) = lock(&sender_manager) {
+                        let _ = manager.remove_connection(&key, &sender_connection);
                     }
-                };
-
-                match state.connections.get_mut(&connection_key) {
-                    Some(connection) => {
-                        let segment_end = segment
-                            .sequence_number
-                            .wrapping_add(segment.payload.len() as u32);
-
-                        if segment_end.wrapping_sub(connection.snd_nxt) < (1u32 << 31) {
-                            connection.snd_nxt = segment_end;
-                        }
-
-                        (connection.rcv_nxt, connection.advertised_receive_window())
-                    }
-                    None => break,
                 }
-            };
-
-            if let Err(e) = send_tcp_packet(
-                &writer_tun,
-                connection_key.local_ip,
-                connection_key.remote_ip,
-                connection_key.local_port,
-                connection_key.remote_port,
-                segment.sequence_number,
-                ack_number,
-                false,
-                true,
-                false,
-                window,
-                &segment.payload,
-            )
-                .await
-            {
-                eprintln!("Failed to transmit TCP data: {}", e);
-                break;
             }
         }
     });
 
-    Ok(())
-}
-
-pub async fn send_tcp_packet(
-    tun: &Tun,
-    source_ip: Ipv4Addr,
-    destination_ip: Ipv4Addr,
-    source_port: u16,
-    destination_port: u16,
-    sequence_number: u32,
-    acknowledgement_number: u32,
-    syn: bool,
-    ack: bool,
-    fin: bool,
-    window_size: u16,
-    payload: &[u8],
-) -> Result<(), Box<dyn Error>> {
-    let key = ConnectionKey {
-        local_ip: source_ip,
-        local_port: source_port,
-        remote_ip: destination_ip,
-        remote_port: destination_port,
-    };
-    let flags = TcpFlags { syn, fin };
-    let packet = encode_tcp(
-        key,
-        sequence_number,
-        ack.then_some(acknowledgement_number),
-        window_size,
-        flags,
-        payload,
-    )?;
-    let sent = tun.send(&packet).await?;
-    if sent != packet.len() {
-        return Err(io::Error::new(io::ErrorKind::WriteZero, "Incomplete TUN packet write").into());
-    }
+    let (tun, connection, manager) = (tun.clone(), connection.clone(), manager.clone());
+    tokio::spawn(async move {
+        let result: io::Result<()> = tokio::select! {
+            _ = stop.cancelled() => Ok(()),
+            result = async {
+                while let Some(segment) = segment_rx.recv().await {
+                    let (ack, window) = {
+                        let mut state = lock(&connection)?;
+                        if state.state == TcpState::Closed {
+                            break;
+                        }
+                        // Only this socket's lock is needed to update sequence and ACK values.
+                        if segment.fin && state.fin_seq.is_none() {
+                            state.begin_close(segment.sequence_number);
+                        } else {
+                            let end = segment.sequence_number.wrapping_add(segment.payload.len() as u32);
+                            if (end.wrapping_sub(state.snd_nxt) as i32) > 0 {
+                                state.snd_nxt = end;
+                            }
+                        }
+                        (state.rcv_nxt, state.advertised_receive_window())
+                    };
+                    let flags = TcpFlags { syn: false, fin: segment.fin };
+                    send_tcp_packet(&tun, key, segment.sequence_number, Some(ack), window, flags, &segment.payload).await?;
+                }
+                Ok(())
+            } => result,
+        };
+        if let Err(error) = result {
+            eprintln!("Failed to transmit TCP data: {}", error);
+            if let Ok(mut manager) = lock(&manager) {
+                let _ = manager.remove_connection(&key, &connection);
+            }
+        }
+    });
     Ok(())
 }
 
@@ -453,6 +401,36 @@ pub async fn send_tcp_packet(
 struct TcpFlags {
     syn: bool,
     fin: bool,
+}
+
+async fn send_ack(
+    tun: &Tun,
+    key: ConnectionKey,
+    seq: u32,
+    ack: u32,
+    window: u16,
+) -> io::Result<()> {
+    send_tcp_packet(tun, key, seq, Some(ack), window, TcpFlags::default(), &[]).await
+}
+
+async fn send_tcp_packet(
+    tun: &Tun,
+    key: ConnectionKey,
+    seq: u32,
+    ack: Option<u32>,
+    window: u16,
+    flags: TcpFlags,
+    payload: &[u8],
+) -> io::Result<()> {
+    let packet = encode_tcp(key, seq, ack, window, flags, payload)?;
+    let sent = tun.send(&packet).await?;
+    if sent != packet.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "Incomplete TUN packet write",
+        ));
+    }
+    Ok(())
 }
 
 /// Build the IPv4 and TCP headers, then calculate their checksums.
@@ -531,160 +509,6 @@ fn internet_checksum(bytes: &[u8], initial_sum: u32) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
-}
-
-pub async fn retry_active_syn(
-    tun: Arc<Tun>,
-    manager: Arc<Mutex<TcpManager>>,
-    key: ConnectionKey,
-    local_isn: u32,
-) {
-    const MAX_RETRIES: usize = 3;
-
-    for attempt in 0..=MAX_RETRIES {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        let pending = {
-            let state = manager.lock().unwrap();
-
-            state
-                .connections
-                .get(&key)
-                .is_some_and(|conn| conn.state == TcpState::SynSent && conn.server_isn == local_isn)
-        };
-
-        if !pending {
-            return;
-        }
-
-        if attempt == MAX_RETRIES {
-            let mut state = manager.lock().unwrap();
-
-            if state
-                .connections
-                .get(&key)
-                .is_some_and(|conn| conn.state == TcpState::SynSent && conn.server_isn == local_isn)
-            {
-                state.remove_connection(&key);
-                eprintln!("Connection timed out");
-            }
-
-            return;
-        }
-
-        if let Err(e) = send_tcp_packet(
-            &tun,
-            key.local_ip,
-            key.remote_ip,
-            key.local_port,
-            key.remote_port,
-            local_isn,
-            0,
-            true,
-            false,
-            false,
-            65535,
-            &[],
-        )
-            .await
-        {
-            eprintln!("SYN retransmission failed: {}", e);
-            return;
-        }
-    }
-}
-
-pub async fn retry_fin(
-    tun: Arc<Tun>,
-    manager: Arc<Mutex<TcpManager>>,
-    key: ConnectionKey,
-    fin_seq: u32,
-) {
-    const MAX_RETRIES: usize = 3;
-
-    for attempt in 0..=MAX_RETRIES {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        let fin_info = {
-            let state = match manager.lock() {
-                Ok(state) => state,
-                Err(_) => {
-                    eprintln!("TCP manager lock poisoned during FIN retry");
-                    return;
-                }
-            };
-
-            state.connections.get(&key).and_then(|connection| {
-                let fin_is_pending = connection.fin_seq == Some(fin_seq)
-                    && matches!(
-                        connection.state,
-                        TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
-                    );
-
-                if fin_is_pending {
-                    Some((connection.rcv_nxt, connection.advertised_receive_window()))
-                } else {
-                    None
-                }
-            })
-        };
-
-        let Some((ack_number, window)) = fin_info else {
-            return;
-        };
-
-        if attempt == MAX_RETRIES {
-            let mut state = match manager.lock() {
-                Ok(state) => state,
-                Err(_) => return,
-            };
-
-            if let Some(connection) = state.connections.get_mut(&key) {
-                if connection.fin_seq == Some(fin_seq)
-                    && matches!(
-                        connection.state,
-                        TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
-                    )
-                {
-                    connection.state = TcpState::Closed;
-                    eprintln!(
-                        "FIN acknowledgment timed out for {}:{}",
-                        key.remote_ip, key.remote_port
-                    );
-                }
-            }
-
-            state.cleanup_closed_connections();
-            return;
-        }
-
-        eprintln!(
-            "Retransmitting FIN for {}:{} (attempt {}).",
-            key.remote_ip,
-            key.remote_port,
-            attempt + 1
-        );
-
-        if let Err(e) = send_tcp_packet(
-            &tun,
-            key.local_ip,
-            key.remote_ip,
-            key.local_port,
-            key.remote_port,
-            fin_seq,
-            ack_number,
-            false,
-            true,
-            true,
-            window,
-            &[],
-        )
-            .await
-        {
-            eprintln!("FIN retransmission failed: {}", e);
-            return;
-        }
-    }
 }
 
 #[cfg(test)]
