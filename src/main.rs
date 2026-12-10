@@ -117,7 +117,7 @@ async fn stdin_listener(
                 })?;
 
                 if state.register_listener(port) {
-                    println!("Listening for TCP connections on port {}", port);
+                    eprintln!("Listening for TCP connections on port {}", port);
                 } else {
                     eprintln!("Port {} already has a listener", port);
                 }
@@ -234,7 +234,7 @@ async fn stdin_listener(
                     continue;
                 }
 
-                println!(
+                eprintln!(
                     "Connecting to {}:{} from port {}",
                     remote_ip, remote_port, key.local_port
                 );
@@ -278,7 +278,7 @@ async fn stdin_listener(
 
                 match close_info {
                     Some((key, fin_seq, ack_number, window)) => {
-                        println!(
+                        eprintln!(
                             "Socket {} is sending FIN (sequence {}).",
                             socket_id, fin_seq
                         );
@@ -354,11 +354,11 @@ async fn stdin_listener(
                 };
 
                 if close_list.is_empty() {
-                    println!("No connections need closing. Exiting.");
+                    eprintln!("No connections need closing. Exiting.");
                     break;
                 }
 
-                println!(
+                eprintln!(
                     "Initiating graceful closure for {} connection(s).",
                     close_list.len()
                 );
@@ -438,13 +438,13 @@ async fn stdin_listener(
                     state.cleanup_closed_connections();
 
                     if remaining > 0 {
-                        println!(
+                        eprintln!(
                             "Shutdown wait finished. Some connections may not have completed the full TCP close handshake."
                         );
                     }
                 }
 
-                println!("Exiting.");
+                eprintln!("Exiting.");
                 break;
             }
 
@@ -463,91 +463,54 @@ async fn stdin_listener(
     Ok(())
 }
 
+/// Read IPv4 packets from the TUN interface and pass valid TCP segments to the connection.
 async fn packet_listener(
     tun: Arc<Tun>,
     manager: Arc<Mutex<TcpManager>>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut buf = [0u8; 1500];
+    // A TUN read contains an IP packet. Leave room for any IPv4 total length.
+    let mut buf = vec![0u8; u16::MAX as usize];
 
     loop {
         let nbytes = tun.recv(&mut buf[..]).await?;
-
         if nbytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "TUN interface closed",
+            ).into());
+        }
+        let bytes = &buf[..nbytes];
+        let Ok(iph) = etherparse::Ipv4HeaderSlice::from_slice(bytes) else {
             continue;
-        }
-
-        let ip_version = buf[0] >> 4;
-
-        match ip_version {
-            6 => continue,
-            4 => {}
-            version => {
-                eprintln!(
-                    "Ignoring packet with unknown IP version: {}",
-                    version
-                );
-                continue;
-            }
-        }
-
-        let iph =
-            match etherparse::Ipv4HeaderSlice::from_slice(&buf[..nbytes]) {
-                Ok(header) => header,
-                Err(e) => {
-                    eprintln!(
-                        "An error occurred while parsing IP packet: {:?}",
-                        e
-                    );
-                    continue;
-                }
-            };
-
+        };
+        let Some(tcp_bytes) = packet::ipv4_payload(&iph, bytes) else {
+            continue;
+        };
         let src = iph.source_addr();
         let dst = iph.destination_addr();
 
         match iph.protocol() {
             IpNumber::ICMP => {
-                println!(
+                eprintln!(
                     "Got an ICMP ping from {} to {}. The TUN interface is probably working.",
                     src, dst
                 );
                 continue;
             }
-            IpNumber::TCP => {
-                println!("Got a TCP packet from {} to {}.", src, dst);
-            }
+            IpNumber::TCP => {}
             _ => continue,
         }
 
-        let ip_header_len = iph.slice().len();
-
-        let tcph = match etherparse::TcpHeaderSlice::from_slice(
-            &buf[ip_header_len..nbytes],
-        ) {
-            Ok(header) => header,
-            Err(e) => {
-                eprintln!(
-                    "An error occurred while parsing TCP packet: {:?}",
-                    e
-                );
-                continue;
-            }
+        let Some(tcph) = packet::tcp_header(src, dst, tcp_bytes) else {
+            continue;
         };
-
-        let local_ip = dst;
-        let remote_ip = src;
-        let local_port = tcph.destination_port();
-        let remote_port = tcph.source_port();
-
         let key = ConnectionKey {
-            local_ip,
-            local_port,
-            remote_ip,
-            remote_port,
+            local_ip: dst,
+            local_port: tcph.destination_port(),
+            remote_ip: src,
+            remote_port: tcph.source_port(),
         };
-
-        let payload_start = ip_header_len + tcph.slice().len();
-        let payload = &buf[payload_start..nbytes];
+        let payload = &tcp_bytes[tcph.slice().len()..];
         packet::handle_tcp(&tun, &manager, key, tcph, payload).await?;
     }
 }

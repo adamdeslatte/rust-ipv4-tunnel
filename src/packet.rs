@@ -1,8 +1,9 @@
 use crate::connection::{Connection, ConnectionKey, TcpManager, TcpState};
 use crate::sending::{sender_task, OutgoingSegment, SendEvent, SendState};
-use etherparse::TcpHeaderSlice;
+use etherparse::{Ipv4HeaderSlice, TcpHeaderSlice};
 use rand::RngCore;
 use std::error::Error;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,9 +14,34 @@ use tokio_tun::Tun;
 
 const TCP_PROTOCOL: u8 = 6;
 const TCP_HEADER_LEN: usize = 20;
-pub const IP_HEADER_LEN: usize = 20;
+const IP_HEADER_LEN: usize = 20;
 static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
 
+/// Return just the IPv4 payload, using the length and checksum from the header.
+pub fn ipv4_payload<'a>(ip: &Ipv4HeaderSlice<'_>, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    let header = ip.slice();
+    let flags_and_offset = u16::from_be_bytes([header[6], header[7]]);
+    // The more-fragments flag and the fragment offset both require reassembly.
+    if flags_and_offset & 0x3fff != 0 || internet_checksum(header, 0) != 0 {
+        return None;
+    }
+    let total_len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    bytes.get(header.len()..total_len)
+}
+
+/// Validate a TCP segment before using its tuple, sequence numbers, or payload.
+pub fn tcp_header<'a>(
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    bytes: &'a [u8],
+) -> Option<TcpHeaderSlice<'a>> {
+    if tcp_checksum_ipv4(source, destination, bytes) != 0 {
+        return None;
+    }
+    TcpHeaderSlice::from_slice(bytes).ok()
+}
+
+/// Process a validated TCP packet.
 pub async fn handle_tcp(
     tun: &Arc<Tun>,
     manager: &Arc<Mutex<TcpManager>>,
@@ -29,23 +55,8 @@ pub async fn handle_tcp(
         remote_ip,
         remote_port,
     } = key;
-    let (src, dst) = (remote_ip, local_ip);
     let seq = tcph.sequence_number();
     let ack_num = tcph.acknowledgment_number();
-
-    println!(
-        "TCP {}:{} -> {}:{} | SYN={} ACK={} FIN={} RST={} | seq={} ack={}",
-        src,
-        tcph.source_port(),
-        dst,
-        tcph.destination_port(),
-        tcph.syn(),
-        tcph.ack(),
-        tcph.fin(),
-        tcph.rst(),
-        seq,
-        ack_num,
-    );
 
     // Handle an incoming SYN.
     if tcph.syn() && !tcph.ack() {
@@ -99,7 +110,7 @@ pub async fn handle_tcp(
         };
 
         if listening {
-            println!(
+            eprintln!(
                 "Received SYN from {}:{}; sending SYN-ACK",
                 remote_ip, remote_port
             );
@@ -245,14 +256,20 @@ pub async fn handle_tcp(
                 .map_err(|_| io::Error::new(io::ErrorKind::Other, "TCP manager lock poisoned"))?;
 
             state.connections.get_mut(&key).map(|connection| {
-                let delivered = connection.receive_data(seq, payload);
-
-                if tcph.fin() {
-                    let fin_sequence = seq.wrapping_add(payload.len() as u32);
-                    connection.queue_fin(fin_sequence);
+                let receive_open = tcph.ack()
+                    && matches!(
+                        connection.state,
+                        TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+                    );
+                let delivered = if receive_open {
+                    connection.receive_data(seq, payload)
+                } else {
+                    Vec::new()
+                };
+                if receive_open && tcph.fin() {
+                    connection.queue_fin(seq.wrapping_add(payload.len() as u32));
                 }
-
-                let fin_consumed = connection.consume_ready_fin();
+                let fin_consumed = receive_open && connection.consume_ready_fin();
 
                 (
                     delivered,
@@ -269,14 +286,14 @@ pub async fn handle_tcp(
             receive_result
         {
             if !delivered.is_empty() {
-                use std::io::Write;
-
-                print!("{}", String::from_utf8_lossy(&delivered));
-                let _ = std::io::stdout().flush();
+                // TCP may split a multibyte character across segments.
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&delivered)?;
+                stdout.flush()?;
             }
 
             if fin_consumed {
-                println!(
+                eprintln!(
                     "\nReceived FIN from {}:{}; connection state is now {:?}.",
                     remote_ip, remote_port, new_state
                 );
@@ -333,7 +350,7 @@ fn start_connection_io(
 
     let send_state = SendState::new(server_isn, peer_window);
 
-    println!(
+    eprintln!(
         "Connection established: {}:{} <-> {}:{} (socket {})",
         key.local_ip, key.local_port, key.remote_ip, key.remote_port, socket_id,
     );
@@ -410,99 +427,110 @@ pub async fn send_tcp_packet(
     window_size: u16,
     payload: &[u8],
 ) -> Result<(), Box<dyn Error>> {
-    let total_len = IP_HEADER_LEN + TCP_HEADER_LEN + payload.len();
-
-    if total_len > u16::MAX as usize {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "TCP packet is too large for an IPv4 packet",
-        )
-            .into());
-    }
-
-    let mut packet = vec![0u8; total_len];
-
-    // IPv4 header.
-    packet[0] = 0x45;
-    packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-
-    let ip_id = NEXT_IP_ID.fetch_add(1, Ordering::Relaxed);
-    packet[4..6].copy_from_slice(&ip_id.to_be_bytes());
-
-    packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
-    packet[8] = 64;
-    packet[9] = TCP_PROTOCOL;
-
-    packet[12..16].copy_from_slice(&source_ip.octets());
-    packet[16..20].copy_from_slice(&destination_ip.octets());
-
-    let ip_checksum = internet_checksum(&packet[..IP_HEADER_LEN]);
-    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
-
-    // TCP header.
-    let tcp_start = IP_HEADER_LEN;
-
-    packet[tcp_start..tcp_start + 2].copy_from_slice(&source_port.to_be_bytes());
-    packet[tcp_start + 2..tcp_start + 4].copy_from_slice(&destination_port.to_be_bytes());
-    packet[tcp_start + 4..tcp_start + 8].copy_from_slice(&sequence_number.to_be_bytes());
-    packet[tcp_start + 8..tcp_start + 12].copy_from_slice(&acknowledgement_number.to_be_bytes());
-
-    packet[tcp_start + 12] = 5 << 4;
-    packet[tcp_start + 13] =
-        (if syn { 0x02 } else { 0 }) | (if ack { 0x10 } else { 0 }) | (if fin { 0x01 } else { 0 });
-
-    packet[tcp_start + 14..tcp_start + 16].copy_from_slice(&window_size.to_be_bytes());
-
-    let payload_start = IP_HEADER_LEN + TCP_HEADER_LEN;
-    packet[payload_start..].copy_from_slice(payload);
-
-    let tcp_checksum = tcp_checksum_ipv4(source_ip, destination_ip, &packet[tcp_start..]);
-
-    packet[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_checksum.to_be_bytes());
-
-    println!(
-        "Writing TCP packet {}:{} -> {}:{} | SYN={} ACK={} FIN={} seq={} ack={}",
-        source_ip,
-        source_port,
-        destination_ip,
-        destination_port,
-        syn,
-        ack,
-        fin,
+    let key = ConnectionKey {
+        local_ip: source_ip,
+        local_port: source_port,
+        remote_ip: destination_ip,
+        remote_port: destination_port,
+    };
+    let flags = TcpFlags { syn, fin };
+    let packet = encode_tcp(
+        key,
         sequence_number,
-        acknowledgement_number,
-    );
-
+        ack.then_some(acknowledgement_number),
+        window_size,
+        flags,
+        payload,
+    )?;
     let sent = tun.send(&packet).await?;
-
     if sent != packet.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            format!(
-                "Incomplete TUN packet write: {} of {} bytes",
-                sent,
-                packet.len()
-            ),
-        )
-            .into());
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "Incomplete TUN packet write").into());
     }
-
-    println!("TUN write succeeded: {} bytes", sent);
-
     Ok(())
 }
 
+#[derive(Default)]
+struct TcpFlags {
+    syn: bool,
+    fin: bool,
+}
+
+/// Build the IPv4 and TCP headers, then calculate their checksums.
+fn encode_tcp(
+    key: ConnectionKey,
+    seq: u32,
+    ack: Option<u32>,
+    window: u16,
+    flags: TcpFlags,
+    payload: &[u8],
+) -> io::Result<Vec<u8>> {
+    let tcp_len = TCP_HEADER_LEN;
+    let total_len = IP_HEADER_LEN + tcp_len + payload.len();
+    let ip_len = u16::try_from(total_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TCP packet is too large for IPv4",
+        )
+    })?;
+    let mut packet = vec![0; total_len];
+
+    // IPv4 header.
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&ip_len.to_be_bytes());
+    let ip_id = NEXT_IP_ID.fetch_add(1, Ordering::Relaxed);
+    packet[4..6].copy_from_slice(&ip_id.to_be_bytes());
+    packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = TCP_PROTOCOL;
+    packet[12..16].copy_from_slice(&key.local_ip.octets());
+    packet[16..20].copy_from_slice(&key.remote_ip.octets());
+    let ip_checksum = internet_checksum(&packet[..IP_HEADER_LEN], 0);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+    // TCP header.
+    let tcp = &mut packet[IP_HEADER_LEN..];
+    tcp[0..2].copy_from_slice(&key.local_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&key.remote_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack.unwrap_or(0).to_be_bytes());
+    tcp[12] = ((tcp_len / 4) as u8) << 4;
+    tcp[13] = u8::from(flags.fin) | (u8::from(flags.syn) << 1) | (u8::from(ack.is_some()) << 4);
+    tcp[14..16].copy_from_slice(&window.to_be_bytes());
+    tcp[tcp_len..].copy_from_slice(payload);
+    let checksum = tcp_checksum_ipv4(key.local_ip, key.remote_ip, tcp);
+    tcp[16..18].copy_from_slice(&checksum.to_be_bytes());
+    Ok(packet)
+}
+
+/// Include the IPv4 addresses, protocol, and TCP length in the TCP checksum.
 fn tcp_checksum_ipv4(source: Ipv4Addr, destination: Ipv4Addr, tcp_segment: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(12 + tcp_segment.len());
+    let mut pseudo = [0u8; 12];
+    pseudo[..4].copy_from_slice(&source.octets());
+    pseudo[4..8].copy_from_slice(&destination.octets());
+    pseudo[9] = TCP_PROTOCOL;
+    pseudo[10..12].copy_from_slice(&(tcp_segment.len() as u16).to_be_bytes());
+    internet_checksum(tcp_segment, checksum_sum(&pseudo))
+}
 
-    pseudo.extend_from_slice(&source.octets());
-    pseudo.extend_from_slice(&destination.octets());
-    pseudo.push(0);
-    pseudo.push(TCP_PROTOCOL);
-    pseudo.extend_from_slice(&(tcp_segment.len() as u16).to_be_bytes());
-    pseudo.extend_from_slice(tcp_segment);
+fn checksum_sum(bytes: &[u8]) -> u32 {
+    let mut sum = 0;
+    let mut chunks = bytes.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        sum += (last as u32) << 8;
+    }
+    sum
+}
 
-    internet_checksum(&pseudo)
+/// Fold the 16-bit words using one's complement arithmetic.
+fn internet_checksum(bytes: &[u8], initial_sum: u32) -> u16 {
+    let mut sum = initial_sum + checksum_sum(bytes);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 pub async fn retry_active_syn(
@@ -630,7 +658,7 @@ pub async fn retry_fin(
             return;
         }
 
-        println!(
+        eprintln!(
             "Retransmitting FIN for {}:{} (attempt {}).",
             key.remote_ip,
             key.remote_port,
@@ -659,21 +687,55 @@ pub async fn retry_fin(
     }
 }
 
-fn internet_checksum(bytes: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut chunks = bytes.chunks_exact(2);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for chunk in &mut chunks {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    fn key() -> ConnectionKey {
+        ConnectionKey {
+            local_ip: Ipv4Addr::new(10, 0, 0, 1),
+            local_port: 2000,
+            remote_ip: Ipv4Addr::new(10, 0, 0, 0),
+            remote_port: 50000,
+        }
     }
 
-    if let Some(&last) = chunks.remainder().first() {
-        sum += (last as u32) << 8;
+    #[test]
+    fn ipv4_length_excludes_padding_and_rejects_fragments() {
+        let mut packet =
+            encode_tcp(key(), 10, Some(20), 1000, TcpFlags::default(), b"abc").unwrap();
+        let length = packet.len();
+        packet.extend_from_slice(&[0xff, 0xff]);
+        let ip = Ipv4HeaderSlice::from_slice(&packet).unwrap();
+        let tcp_bytes = ipv4_payload(&ip, &packet).unwrap();
+        assert_eq!(tcp_bytes.len(), length - IP_HEADER_LEN);
+        assert!(tcp_header(key().local_ip, key().remote_ip, tcp_bytes).is_some());
+        assert!(ipv4_payload(&ip, &packet[..length - 1]).is_none());
+
+        packet[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        packet[10..12].fill(0);
+        let checksum = internet_checksum(&packet[..IP_HEADER_LEN], 0);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        let ip = Ipv4HeaderSlice::from_slice(&packet).unwrap();
+        assert!(ipv4_payload(&ip, &packet).is_none());
     }
 
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
+    #[test]
+    fn corrupt_headers_and_payload_are_rejected() {
+        let packet = encode_tcp(key(), 10, Some(20), 1000, TcpFlags::default(), b"abc").unwrap();
+        let mut ip_packet = packet.clone();
+        ip_packet[8] ^= 1;
+        let ip = Ipv4HeaderSlice::from_slice(&ip_packet).unwrap();
+        assert!(ipv4_payload(&ip, &ip_packet).is_none());
+        for changed in [IP_HEADER_LEN + 8, IP_HEADER_LEN + TCP_HEADER_LEN] {
+            let mut tcp_packet = packet.clone();
+            tcp_packet[changed] ^= 1;
+            assert!(tcp_header(
+                key().local_ip,
+                key().remote_ip,
+                &tcp_packet[IP_HEADER_LEN..]
+            )
+                .is_none());
+        }
     }
-
-    !(sum as u16)
 }
