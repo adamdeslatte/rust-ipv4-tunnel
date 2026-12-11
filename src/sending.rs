@@ -1,3 +1,5 @@
+mod persist;
+
 use std::collections::VecDeque;
 use std::io;
 use std::time::Duration;
@@ -276,7 +278,7 @@ impl SendState {
         if now < flight.retry_at {
             return Ok(None);
         }
-        // Karn's algorithm: ACKs covering retransmitted data
+        // ACKs covering retransmitted data
         // cannot provide an unambiguous RTT measurement.
         self.rtt_sample = None;
         self.rtt_blocked_until = Some(self.snd_nxt);
@@ -309,8 +311,17 @@ pub async fn sender_task(
     mut event_rx: mpsc::UnboundedReceiver<SendEvent>,
     segment_tx: mpsc::Sender<OutgoingSegment>,
 ) -> io::Result<()> {
+    let mut persist = persist::PersistTimer::default();
     loop {
+        let probe_at = persist.update(&mut state, Instant::now());
         tokio::select! {
+            _ = wait_until(probe_at) => {
+                if let Some(segment) = persist.next_probe(&mut state, Instant::now()) {
+                    if segment_tx.send(segment).await.is_err() {
+                        break;
+                    }
+                }
+            }
             event = event_rx.recv() => {
                 let now = Instant::now();
                 match event {
@@ -328,7 +339,7 @@ pub async fn sender_task(
                     permit.send(segment);
                 }
             }
-            _ = wait_until(state.deadline()) => {
+            _ = wait_until(state.deadline()), if probe_at.is_none() => {
                 if let Some(segment) = state.retransmission(Instant::now())? {
                     if segment_tx.send(segment).await.is_err() {
                         break;
