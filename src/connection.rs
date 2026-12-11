@@ -1,9 +1,38 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
 use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::{self, Instant};
+use tokio_util::sync::CancellationToken;
 
 use crate::sending::SendEvent;
 
+/// Default TCP payload limit for IPv4 peers that omit the MSS option.
+pub const DEFAULT_IPV4_MSS: u16 = 536;
+
+const FIRST_EPHEMERAL_PORT: u16 = 49152;
+const RECEIVE_WINDOW: u16 = u16::MAX;
+/// Maximum segment lifetime used by this educational TCP stack.
+const MSL: Duration = Duration::from_secs(30);
+
+/// Retain connections in TIME-WAIT for twice the MSL.
+pub const TIME_WAIT_DURATION: Duration = Duration::from_secs(MSL.as_secs() * 2);
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(180);
+const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+pub type SharedManager = Arc<Mutex<TcpManager>>;
+pub type SharedConnection = Arc<Mutex<Connection>>;
+
+pub fn lock<T>(value: &Mutex<T>) -> io::Result<MutexGuard<'_, T>> {
+    value
+        .lock()
+        .map_err(|_| io::Error::other("TCP state lock poisoned"))
+}
+
+/// The four addresses and ports that identify a TCP connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionKey {
     pub local_ip: Ipv4Addr,
@@ -12,6 +41,7 @@ pub struct ConnectionKey {
     pub remote_port: u16,
 }
 
+/// The current phase of the TCP handshake, data transfer, or teardown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpState {
     SynSent,
@@ -26,20 +56,34 @@ pub enum TcpState {
     Closed,
 }
 
+/// State shared by the packet listener and the writer for one socket.
 #[derive(Debug)]
 pub struct Connection {
     pub key: ConnectionKey,
+    // These are the initial sequence numbers of the peer and this endpoint.
     pub client_isn: u32,
     pub server_isn: u32,
+    // The peer advertises how many bytes it can accept.
     pub peer_window: u16,
+    /// Maximum TCP payload size advertised by the peer during the handshake.
+    pub peer_mss: u16,
+    // The next sequence number we expect from the peer.
     pub rcv_nxt: u32,
+    // The next sequence number after everything the writer has sent.
     pub snd_nxt: u32,
     pub receive_window: u16,
     pub state: TcpState,
     pub socket_id: Option<u32>,
-    pub event_tx: Option<mpsc::Sender<SendEvent>>,
+    pub event_tx: Option<mpsc::UnboundedSender<SendEvent>>,
     pub initiated_locally: bool,
     pub fin_seq: Option<u32>,
+    // A queued close prevents new sends while earlier data drains.
+    pub close_queued: bool,
+    // Removing the connection wakes its sender, writer, and timers.
+    pub stop: CancellationToken,
+    pub handshake_done: CancellationToken,
+    /// Deadline after which a TIME-WAIT connection can be removed.
+    pub time_wait_deadline: Option<Instant>,
 
     // Bytes are indexed by their TCP sequence number until all preceding
     // bytes arrive.
@@ -50,6 +94,7 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Create a connection for an incoming SYN on a listening port.
     pub fn new_pending(
         key: ConnectionKey,
         client_isn: u32,
@@ -61,47 +106,52 @@ impl Connection {
             client_isn,
             server_isn,
             peer_window,
+            peer_mss: DEFAULT_IPV4_MSS,
             rcv_nxt: client_isn.wrapping_add(1),
             snd_nxt: server_isn.wrapping_add(1),
-            receive_window: 65535,
+            receive_window: RECEIVE_WINDOW,
             state: TcpState::SynReceived,
             socket_id: None,
             event_tx: None,
             initiated_locally: false,
             fin_seq: None,
+            close_queued: false,
+            stop: CancellationToken::new(),
+            handshake_done: CancellationToken::new(),
+            time_wait_deadline: None,
             receive_buffer: HashMap::new(),
             pending_fin: None,
         }
     }
 
+    /// Create a connection that is waiting for a SYN-ACK.
     pub fn new_active(key: ConnectionKey, local_isn: u32) -> Self {
         Self {
             key,
             client_isn: 0,
             server_isn: local_isn,
             peer_window: 0,
+            peer_mss: DEFAULT_IPV4_MSS,
             rcv_nxt: 0,
             snd_nxt: local_isn.wrapping_add(1),
-            receive_window: 65535,
+            receive_window: RECEIVE_WINDOW,
             state: TcpState::SynSent,
             socket_id: None,
             event_tx: None,
             initiated_locally: true,
             fin_seq: None,
+            close_queued: false,
+            stop: CancellationToken::new(),
+            handshake_done: CancellationToken::new(),
+            time_wait_deadline: None,
             receive_buffer: HashMap::new(),
             pending_fin: None,
         }
     }
 
-    pub fn receive_syn_ack(
-        &mut self,
-        seq: u32,
-        ack: u32,
-        window: u16,
-    ) -> bool {
-        if self.state != TcpState::SynSent
-            || ack != self.server_isn.wrapping_add(1)
-        {
+    /// Validate the acknowledgment of our SYN and record the peer sequence number.
+    pub fn receive_syn_ack(&mut self, seq: u32, ack: u32, window: u16) -> bool {
+        if self.state != TcpState::SynSent || ack != self.server_isn.wrapping_add(1) {
             return false;
         }
 
@@ -109,6 +159,43 @@ impl Connection {
         self.rcv_nxt = seq.wrapping_add(1);
         self.peer_window = window;
         self.state = TcpState::SynReceived;
+        true
+    }
+
+    /// Send is allowed until the application queues a close, even after a peer FIN.
+    pub fn can_send(&self) -> bool {
+        !self.close_queued && matches!(self.state, TcpState::Established | TcpState::CloseWait)
+    }
+
+    /// The peer can send until we consume its FIN, even after we send our own.
+    pub fn receive_open(&self) -> bool {
+        matches!(
+            self.state,
+            TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+        )
+    }
+
+    /// Put application bytes in the sender's queue before a close can be queued.
+    pub fn queue_data(&self, data: &[u8]) -> bool {
+        self.can_send()
+            && self
+            .event_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(SendEvent::QueueData(data.to_vec())).is_ok())
+    }
+
+    /// Queue the FIN on the same channel as application data so it follows those bytes.
+    pub fn queue_close(&mut self) -> bool {
+        if !self.can_send() {
+            return false;
+        }
+        let Some(sender) = &self.event_tx else {
+            return false;
+        };
+        if sender.send(SendEvent::QueueFin).is_err() {
+            return false;
+        }
+        self.close_queued = true;
         true
     }
 
@@ -123,11 +210,7 @@ impl Connection {
 
     /// Buffer payload by sequence number and return only newly contiguous
     /// bytes. Duplicate bytes are ignored.
-    pub fn receive_data(
-        &mut self,
-        sequence_number: u32,
-        payload: &[u8],
-    ) -> Vec<u8> {
+    pub fn receive_data(&mut self, sequence_number: u32, payload: &[u8]) -> Vec<u8> {
         let mut delivered = Vec::new();
 
         if payload.is_empty() {
@@ -135,6 +218,9 @@ impl Connection {
         }
 
         let available_window = self.advertised_receive_window() as u32;
+        let deliver_until = self.pending_fin.map_or(available_window, |fin| {
+            available_window.min(fin.wrapping_sub(self.rcv_nxt))
+        });
 
         if available_window == 0 {
             return delivered;
@@ -146,15 +232,16 @@ impl Connection {
 
             // Accept only bytes inside the current receive window and
             // forward half of the TCP sequence-number space.
-            if distance < available_window && distance < (1u32 << 31) {
-                self.receive_buffer
-                    .entry(byte_sequence)
-                    .or_insert(byte);
+            if distance < deliver_until {
+                self.receive_buffer.entry(byte_sequence).or_insert(byte);
             }
         }
 
         // Deliver everything that is now contiguous.
-        while let Some(byte) = self.receive_buffer.remove(&self.rcv_nxt) {
+        while self.pending_fin != Some(self.rcv_nxt) {
+            let Some(byte) = self.receive_buffer.remove(&self.rcv_nxt) else {
+                break;
+            };
             delivered.push(byte);
             self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
         }
@@ -167,13 +254,10 @@ impl Connection {
     pub fn queue_fin(&mut self, fin_sequence: u32) {
         let distance = fin_sequence.wrapping_sub(self.rcv_nxt);
 
-        if distance < self.receive_window as u32
-            && distance < (1u32 << 31)
-        {
+        if distance < self.advertised_receive_window() as u32 {
             match self.pending_fin {
                 Some(existing) => {
-                    let existing_distance =
-                        existing.wrapping_sub(self.rcv_nxt);
+                    let existing_distance = existing.wrapping_sub(self.rcv_nxt);
 
                     if distance < existing_distance {
                         self.pending_fin = Some(fin_sequence);
@@ -196,21 +280,30 @@ impl Connection {
         false
     }
 
-    /// Begin local connection closure. The caller must transmit a FIN using
-    /// the returned sequence number.
-    pub fn begin_close(&mut self) -> Option<u32> {
+    /// Record the FIN that the sender sequenced after all queued data.
+    pub fn begin_close(&mut self, fin_seq: u32) {
         let next_state = match self.state {
             TcpState::Established => TcpState::FinWait1,
             TcpState::CloseWait => TcpState::LastAck,
-            _ => return None,
+            _ => return,
         };
 
-        let fin_seq = self.snd_nxt;
-        self.snd_nxt = self.snd_nxt.wrapping_add(1);
+        self.snd_nxt = fin_seq.wrapping_add(1);
         self.fin_seq = Some(fin_seq);
         self.state = next_state;
+    }
 
-        Some(fin_seq)
+    /// Enter TIME-WAIT and retain the connection for twice the MSL.
+    fn enter_time_wait(&mut self) {
+        self.state = TcpState::TimeWait;
+        self.restart_time_wait();
+    }
+
+    /// Restart TIME-WAIT when the peer retransmits its FIN.
+    pub fn restart_time_wait(&mut self) {
+        if self.state == TcpState::TimeWait {
+            self.time_wait_deadline = Some(Instant::now() + TIME_WAIT_DURATION);
+        }
     }
 
     /// Process acknowledgment of our FIN.
@@ -226,7 +319,11 @@ impl Connection {
             _ => return false,
         };
 
-        self.state = next_state;
+        if next_state == TcpState::TimeWait {
+            self.enter_time_wait();
+        } else {
+            self.state = next_state;
+        }
         true
     }
 
@@ -244,16 +341,24 @@ impl Connection {
         };
 
         self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-        self.state = next_state;
+        self.receive_buffer.clear();
+        if next_state == TcpState::TimeWait {
+            self.enter_time_wait();
+        } else {
+            self.state = next_state;
+        }
 
         true
     }
 }
 
-#[derive(Debug, Default)]
+/// Manage listeners and look up connections. Drop this lock before doing packet I/O.
+#[derive(Debug)]
 pub struct TcpManager {
-    pub listeners: HashSet<u16>,
-    pub connections: HashMap<ConnectionKey, Connection>,
+    listeners: HashSet<u16>,
+    connections: HashMap<ConnectionKey, SharedConnection>,
+    socket_keys: HashMap<u32, ConnectionKey>,
+    available_ports: BTreeSet<u16>,
     next_socket_id: u32,
     next_ephemeral_port: u16,
 }
@@ -263,173 +368,165 @@ impl TcpManager {
         Self {
             listeners: HashSet::new(),
             connections: HashMap::new(),
+            socket_keys: HashMap::new(),
+            available_ports: (FIRST_EPHEMERAL_PORT..=u16::MAX).collect(),
             next_socket_id: 1,
-            next_ephemeral_port: 49152,
+            next_ephemeral_port: FIRST_EPHEMERAL_PORT,
         }
     }
 
     pub fn register_listener(&mut self, port: u16) -> bool {
-        if port == 0
-            || self.connections.keys().any(|key| key.local_port == port)
-        {
+        if port == 0 || (port >= FIRST_EPHEMERAL_PORT && !self.available_ports.remove(&port)) {
             return false;
         }
-
         self.listeners.insert(port)
     }
 
-    pub fn is_listening(&self, port: u16) -> bool {
-        self.listeners.contains(&port)
+    pub fn get_connection(&self, key: &ConnectionKey) -> Option<SharedConnection> {
+        self.connections.get(key).cloned()
     }
 
-    pub fn get_connection(
-        &self,
-        key: &ConnectionKey,
-    ) -> Option<&Connection> {
-        self.connections.get(key)
+    pub fn get_by_socket_id(&self, socket_id: u32) -> Option<SharedConnection> {
+        self.get_connection(self.socket_keys.get(&socket_id)?)
     }
 
-    pub fn get_connection_mut(
-        &mut self,
-        key: &ConnectionKey,
-    ) -> Option<&mut Connection> {
-        self.connections.get_mut(key)
-    }
-
-    pub fn insert_pending(&mut self, connection: Connection) -> bool {
-        if !self.is_listening(connection.key.local_port)
-            || self.connections.contains_key(&connection.key)
-        {
-            return false;
+    pub fn insert_pending(&mut self, connection: Connection) -> Option<SharedConnection> {
+        let key = connection.key;
+        if !self.listeners.contains(&key.local_port) || self.connections.contains_key(&key) {
+            return None;
         }
+        Some(self.insert(connection))
+    }
 
-        self.connections.insert(connection.key, connection);
-        true
+    fn insert(&mut self, connection: Connection) -> SharedConnection {
+        let key = connection.key;
+        let connection = Arc::new(Mutex::new(connection));
+        self.connections.insert(key, connection.clone());
+        connection
     }
 
     pub fn establish(
         &mut self,
         key: &ConnectionKey,
-        event_tx: mpsc::Sender<SendEvent>,
-    ) -> Option<u32> {
-        let connection = self.connections.get_mut(key)?;
-
+        event_tx: mpsc::UnboundedSender<SendEvent>,
+    ) -> io::Result<Option<u32>> {
+        let Some(connection) = self.connections.get(key) else {
+            return Ok(None);
+        };
+        let mut connection = lock(connection)?;
         if connection.state != TcpState::SynReceived {
-            return None;
+            return Ok(None);
         }
 
         let socket_id = self.next_socket_id;
         self.next_socket_id = self.next_socket_id.wrapping_add(1);
-
+        self.socket_keys.insert(socket_id, *key);
         connection.state = TcpState::Established;
         connection.socket_id = Some(socket_id);
         connection.event_tx = Some(event_tx);
-
-        Some(socket_id)
+        connection.handshake_done.cancel();
+        Ok(Some(socket_id))
     }
 
-    pub fn get_by_socket_id(&self, socket_id: u32) -> Option<&Connection> {
-        self.connections.values().find(|connection| {
-            connection.socket_id == Some(socket_id)
-                && connection.state != TcpState::Closed
-        })
+    /// Take a snapshot for exit so each socket can close outside the manager lock.
+    pub fn shutdown_connections(&mut self) -> Vec<SharedConnection> {
+        self.listeners.clear();
+        self.connections.values().cloned().collect()
     }
 
-    pub fn get_by_socket_id_mut(
-        &mut self,
-        socket_id: u32,
-    ) -> Option<&mut Connection> {
-        self.connections.values_mut().find(|connection| {
-            connection.socket_id == Some(socket_id)
-                && connection.state != TcpState::Closed
-        })
+    pub fn is_empty(&self) -> bool {
+        self.connections.is_empty()
     }
 
-    pub fn active_socket_ids(&self) -> Vec<u32> {
-        self.connections
-            .values()
-            .filter_map(|connection| {
-                if connection.state != TcpState::Closed {
-                    connection.socket_id
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
+    /// Remove this connection only if its tuple still points to the same socket.
     pub fn remove_connection(
         &mut self,
         key: &ConnectionKey,
-    ) -> Option<Connection> {
-        self.connections.remove(key)
-    }
-
-    pub fn remove_by_socket_id(
-        &mut self,
-        socket_id: u32,
-    ) -> Option<Connection> {
-        let key = self.connections.iter().find_map(|(key, connection)| {
-            if connection.socket_id == Some(socket_id) {
-                Some(*key)
-            } else {
-                None
+        expected: &SharedConnection,
+    ) -> io::Result<()> {
+        if self
+            .connections
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            let connection = lock(expected)?;
+            self.connections.remove(key);
+            if let Some(id) = connection.socket_id {
+                self.socket_keys.remove(&id);
             }
-        })?;
-
-        self.connections.remove(&key)
+            if connection.initiated_locally {
+                self.available_ports.insert(key.local_port);
+            }
+            connection.stop.cancel();
+        }
+        Ok(())
     }
 
-    pub fn cleanup_closed_connections(&mut self) -> usize {
-        let before = self.connections.len();
-
-        self.connections
-            .retain(|_, connection| connection.state != TcpState::Closed);
-
-        before - self.connections.len()
-    }
-
+    /// Allocate the next free ephemeral port without scanning the connection table.
     pub fn create_active(
         &mut self,
         local_ip: Ipv4Addr,
         remote_ip: Ipv4Addr,
         remote_port: u16,
         local_isn: u32,
-    ) -> Option<ConnectionKey> {
+    ) -> Option<SharedConnection> {
         if remote_port == 0 {
             return None;
         }
 
-        for _ in 0..16384 {
-            let port = self.next_ephemeral_port;
-
-            self.next_ephemeral_port = if port == 65535 {
-                49152
-            } else {
-                port + 1
-            };
-
-            if self.listeners.contains(&port)
-                || self.connections.keys().any(|key| key.local_port == port)
-            {
-                continue;
-            }
-
-            let key = ConnectionKey {
-                local_ip,
-                local_port: port,
-                remote_ip,
-                remote_port,
-            };
-
-            self.connections
-                .insert(key, Connection::new_active(key, local_isn));
-
-            return Some(key);
-        }
-
-        None
+        let port = self
+            .available_ports
+            .range(self.next_ephemeral_port..)
+            .next()
+            .or_else(|| self.available_ports.first())
+            .copied()?;
+        self.available_ports.remove(&port);
+        self.next_ephemeral_port = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL_PORT);
+        let key = ConnectionKey {
+            local_ip,
+            local_port: port,
+            remote_ip,
+            remote_port,
+        };
+        Some(self.insert(Connection::new_active(key, local_isn)))
     }
+}
+
+/// Queue the remaining closes and wait for sockets that were already closing.
+pub async fn close_connections(manager: &SharedManager) -> std::io::Result<()> {
+    let connections = lock(manager)?.shutdown_connections();
+    if !connections.is_empty() {
+        eprintln!("Waiting for {} connection(s) to close.", connections.len());
+    }
+    for connection in connections {
+        let pending = {
+            let mut state = lock(&connection)?;
+            if matches!(state.state, TcpState::SynSent | TcpState::SynReceived) {
+                state.state = TcpState::Closed;
+                Some(state.key)
+            } else {
+                state.queue_close();
+                None
+            }
+        };
+        if let Some(key) = pending {
+            lock(manager)?.remove_connection(&key, &connection)?;
+        }
+    }
+
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    // Keep the listener running through TIME-WAIT so it can ACK retransmitted FINs.
+    while !lock(manager)?.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Timed out waiting for TCP connections to close",
+            ));
+        }
+        time::sleep(SHUTDOWN_CHECK_INTERVAL).await;
+    }
+    eprintln!("Exiting.");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -455,11 +552,11 @@ mod tests {
         let mut manager = TcpManager::new();
         let key = make_key(50000);
 
-        assert!(!manager.insert_pending(make_connection(key)));
+        assert!(manager.insert_pending(make_connection(key)).is_none());
         assert!(manager.connections.is_empty());
 
         assert!(manager.register_listener(8080));
-        assert!(manager.insert_pending(make_connection(key)));
+        assert!(manager.insert_pending(make_connection(key)).is_some());
         assert_eq!(manager.connections.len(), 1);
     }
 
@@ -472,8 +569,10 @@ mod tests {
         let first_key = make_key(50000);
         let second_key = make_key(50001);
 
-        assert!(manager.insert_pending(make_connection(first_key)));
-        assert!(manager.insert_pending(make_connection(second_key)));
+        assert!(manager.insert_pending(make_connection(first_key)).is_some());
+        assert!(manager
+            .insert_pending(make_connection(second_key))
+            .is_some());
         assert_eq!(manager.connections.len(), 2);
     }
 
@@ -485,8 +584,8 @@ mod tests {
 
         let key = make_key(50000);
 
-        assert!(manager.insert_pending(make_connection(key)));
-        assert!(!manager.insert_pending(make_connection(key)));
+        assert!(manager.insert_pending(make_connection(key)).is_some());
+        assert!(manager.insert_pending(make_connection(key)).is_none());
     }
 
     #[tokio::test]
@@ -498,14 +597,16 @@ mod tests {
         let first_key = make_key(50000);
         let second_key = make_key(50001);
 
-        assert!(manager.insert_pending(make_connection(first_key)));
-        assert!(manager.insert_pending(make_connection(second_key)));
+        assert!(manager.insert_pending(make_connection(first_key)).is_some());
+        assert!(manager
+            .insert_pending(make_connection(second_key))
+            .is_some());
 
-        let (first_tx, _first_rx) = mpsc::channel(1);
-        let (second_tx, _second_rx) = mpsc::channel(1);
+        let (first_tx, _first_rx) = mpsc::unbounded_channel();
+        let (second_tx, _second_rx) = mpsc::unbounded_channel();
 
-        let first_socket = manager.establish(&first_key, first_tx).unwrap();
-        let second_socket = manager.establish(&second_key, second_tx).unwrap();
+        let first_socket = manager.establish(&first_key, first_tx).unwrap().unwrap();
+        let second_socket = manager.establish(&second_key, second_tx).unwrap().unwrap();
 
         assert_ne!(first_socket, second_socket);
     }
@@ -527,18 +628,15 @@ mod tests {
 
         let key = make_key(50000);
 
-        assert!(manager.insert_pending(make_connection(key)));
+        assert!(manager.insert_pending(make_connection(key)).is_some());
 
-        let (event_tx, _event_rx) = mpsc::channel(1);
-        let socket_id = manager.establish(&key, event_tx).unwrap();
-
-        let fin_seq = manager
-            .get_by_socket_id_mut(socket_id)
-            .unwrap()
-            .begin_close()
-            .unwrap();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let socket_id = manager.establish(&key, event_tx).unwrap().unwrap();
 
         let connection = manager.get_by_socket_id(socket_id).unwrap();
+        let mut connection = lock(&connection).unwrap();
+        let fin_seq = connection.snd_nxt;
+        connection.begin_close(fin_seq);
 
         assert_eq!(connection.state, TcpState::FinWait1);
         assert_eq!(connection.fin_seq, Some(fin_seq));
@@ -553,25 +651,25 @@ mod tests {
         let first_key = make_key(50000);
         let second_key = make_key(50001);
 
-        assert!(manager.insert_pending(make_connection(first_key)));
-        assert!(manager.insert_pending(make_connection(second_key)));
+        assert!(manager.insert_pending(make_connection(first_key)).is_some());
+        assert!(manager
+            .insert_pending(make_connection(second_key))
+            .is_some());
 
-        let (first_tx, _first_rx) = mpsc::channel(1);
-        let (second_tx, _second_rx) = mpsc::channel(1);
+        let (first_tx, _first_rx) = mpsc::unbounded_channel();
+        let (second_tx, _second_rx) = mpsc::unbounded_channel();
 
-        let first_id = manager.establish(&first_key, first_tx).unwrap();
-        let second_id = manager.establish(&second_key, second_tx).unwrap();
+        let first_id = manager.establish(&first_key, first_tx).unwrap().unwrap();
+        let second_id = manager.establish(&second_key, second_tx).unwrap().unwrap();
 
-        manager
-            .get_by_socket_id_mut(first_id)
-            .unwrap()
-            .begin_close()
-            .unwrap();
+        let first = manager.get_by_socket_id(first_id).unwrap();
+        let fin_seq = lock(&first).unwrap().snd_nxt;
+        lock(&first).unwrap().begin_close(fin_seq);
 
         assert!(manager.get_by_socket_id(first_id).is_some());
         assert!(manager.get_by_socket_id(second_id).is_some());
 
-        manager.remove_by_socket_id(first_id);
+        manager.remove_connection(&first_key, &first).unwrap();
 
         assert!(manager.get_by_socket_id(first_id).is_none());
         assert!(manager.get_by_socket_id(second_id).is_some());
@@ -585,15 +683,16 @@ mod tests {
 
         let key = make_key(50000);
 
-        assert!(manager.insert_pending(make_connection(key)));
+        assert!(manager.insert_pending(make_connection(key)).is_some());
 
-        let (event_tx, _event_rx) = mpsc::channel(1);
-        let socket_id = manager.establish(&key, event_tx).unwrap();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let socket_id = manager.establish(&key, event_tx).unwrap().unwrap();
 
-        manager.get_by_socket_id_mut(socket_id).unwrap().state =
-            TcpState::Closed;
+        let connection = manager.get_by_socket_id(socket_id).unwrap();
+        lock(&connection).unwrap().state = TcpState::Closed;
+        manager.remove_connection(&key, &connection).unwrap();
 
-        assert_eq!(manager.cleanup_closed_connections(), 1);
+        assert!(lock(&connection).unwrap().stop.is_cancelled());
         assert!(manager.connections.is_empty());
     }
 
@@ -620,10 +719,7 @@ mod tests {
         let key = make_key(50000);
         let mut connection = make_connection(key);
 
-        assert_eq!(
-            connection.receive_data(1001, b"abc"),
-            b"abc".to_vec()
-        );
+        assert_eq!(connection.receive_data(1001, b"abc"), b"abc".to_vec());
 
         assert!(connection.receive_data(1001, b"abc").is_empty());
         assert_eq!(connection.rcv_nxt, 1004);
@@ -639,10 +735,7 @@ mod tests {
 
         assert!(!connection.consume_ready_fin());
 
-        assert_eq!(
-            connection.receive_data(1001, b"abc"),
-            b"abc".to_vec()
-        );
+        assert_eq!(connection.receive_data(1001, b"abc"), b"abc".to_vec());
 
         assert!(connection.consume_ready_fin());
         assert_eq!(connection.rcv_nxt, 1005);
@@ -703,7 +796,8 @@ mod tests {
         let mut connection = make_connection(key);
 
         connection.state = TcpState::Established;
-        let fin_seq = connection.begin_close().unwrap();
+        let fin_seq = connection.snd_nxt;
+        connection.begin_close(fin_seq);
 
         assert!(connection.acknowledge_fin(fin_seq.wrapping_add(1)));
         assert_eq!(connection.state, TcpState::FinWait2);
