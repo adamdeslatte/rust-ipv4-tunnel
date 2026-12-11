@@ -422,27 +422,6 @@ mod tests {
     }
 
     #[test]
-    fn fin_follows_data_and_a_cumulative_ack_frees_both() {
-        let now = Instant::now();
-        let mut state = SendState::new(100, 3, 0, 1000);
-
-        state.queue_data(b"abcde", now);
-        state.queue_close(now);
-        state.queue_data(b"late", now);
-        assert_eq!(state.next_segment(now).unwrap().payload, b"abc");
-        assert!(state.next_segment(now).is_none());
-
-        assert!(state.process_ack(0, 104, 3, now));
-        assert_eq!(state.next_segment(now).unwrap().payload, b"de");
-        let fin = state.next_segment(now).unwrap();
-        assert_eq!(fin.sequence_number, 106);
-        assert!(fin.fin);
-        assert!(state.process_ack(0, 107, 3, now));
-        assert_eq!(state.buffered_bytes(), 0);
-        assert!(state.deadline().is_none());
-    }
-
-    #[test]
     fn outgoing_segments_respect_negotiated_mss() {
         let now = Instant::now();
         let mut state = SendState::new(1000, 5000, 0, 536);
@@ -484,4 +463,27 @@ mod tests {
         assert_eq!(retry.sequence_number, original.sequence_number);
         assert_eq!(retry.payload, original.payload);
     }
+
+    #[test]
+    fn fin_follows_data_and_a_cumulative_ack_frees_both() {
+        let now = Instant::now();
+        let mut state = SendState::new(100, 3, 0, 1000);
+
+        state.queue_data(b"abcde", now);
+        state.queue_close(now);
+        state.queue_data(b"late", now);
+        assert_eq!(state.next_segment(now).unwrap().payload, b"abc");
+        assert!(state.next_segment(now).is_none());
+
+        assert!(state.process_ack(0, 104, 3, now));
+        assert_eq!(state.next_segment(now).unwrap().payload, b"de");
+        let fin = state.next_segment(now).unwrap();
+        assert_eq!(fin.sequence_number, 106);
+        assert!(fin.fin);
+        assert!(state.process_ack(0, 107, 3, now));
+        assert_eq!(state.buffered_bytes(), 0);
+        assert!(state.deadline().is_none());
+    }
+
+
 }

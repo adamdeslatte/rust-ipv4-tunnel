@@ -16,6 +16,7 @@ use std::future::Future;
 const IP_HEADER_LEN: usize = 20;
 const TCP_HEADER_LEN: usize = 20;
 const TCP_PROTOCOL: u8 = 6;
+const MSS_OPTION_LEN: usize = 4;
 const SYN_RETRIES: usize = 5;
 const SEGMENT_QUEUE_SIZE: usize = 100;
 static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
@@ -36,7 +37,13 @@ fn advertised_mss(tcp: &TcpHeaderSlice<'_>) -> u16 {
 /// Cap TCP payloads by the peer's MSS and the local interface MTU.
 /// Outgoing data packets use fixed IPv4 and TCP headers without options.
 fn effective_mss(peer_mss: u16, mtu: usize) -> io::Result<u16> {
+    Ok(peer_mss.min(local_mss(mtu)?))
+}
+
+/// Calculate the largest payload the TUN interface can carry in one IPv4 TCP packet.
+fn local_mss(mtu: usize) -> io::Result<u16> {
     let payload_limit = mtu
+        .min(usize::from(u16::MAX))
         .checked_sub(IP_HEADER_LEN + TCP_HEADER_LEN)
         .filter(|limit| *limit > 0)
         .ok_or_else(|| {
@@ -45,7 +52,12 @@ fn effective_mss(peer_mss: u16, mtu: usize) -> io::Result<u16> {
                 "TUN MTU is too small for TCP payloads",
             )
         })?;
-    Ok(usize::from(peer_mss).min(payload_limit) as u16)
+    Ok(payload_limit as u16)
+}
+
+fn interface_mtu(tun: &Tun) -> io::Result<usize> {
+    usize::try_from(tun.mtu().map_err(io::Error::other)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
 /// Return just the IPv4 payload, using the length and checksum from the header.
@@ -354,9 +366,12 @@ async fn send_handshake(tun: &Tun, connection: &SharedConnection) -> io::Result<
             state.advertised_receive_window(),
         )
     };
+    let mss = local_mss(interface_mtu(tun)?)?;
     let flags = TcpFlags {
         syn: true,
-        fin: false,
+        // The SYN itself needs space for the four-byte option.
+        mss: (usize::from(mss) >= MSS_OPTION_LEN).then_some(mss),
+        ..TcpFlags::default()
     };
     send_tcp_packet(tun, key, seq, ack, window, flags, &[]).await
 }
@@ -465,7 +480,7 @@ fn start_connection_io(
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (segment_tx, mut segment_rx) = mpsc::channel::<OutgoingSegment>(SEGMENT_QUEUE_SIZE);
     // Query the interface before taking the per-connection lock.
-    let mtu = tun.mtu().map_err(io::Error::other)? as usize;
+    let mtu = interface_mtu(tun)?;
     let (key, send_state, stop) = {
         let state = lock(connection)?;
         let send_state = SendState::new(
@@ -522,7 +537,7 @@ fn start_connection_io(
                         }
                         (state.rcv_nxt, state.advertised_receive_window())
                     };
-                    let flags = TcpFlags { syn: false, fin: segment.fin };
+                    let flags = TcpFlags { fin: segment.fin, ..TcpFlags::default() };
                     send_tcp_packet(&tun, key, segment.sequence_number, Some(ack), window, flags, &segment.payload).await?;
                 }
                 Ok(())
@@ -542,6 +557,8 @@ fn start_connection_io(
 struct TcpFlags {
     syn: bool,
     fin: bool,
+    /// The local MSS option sent with a SYN or SYN-ACK.
+    mss: Option<u16>,
 }
 
 async fn send_ack(
@@ -583,7 +600,8 @@ fn encode_tcp(
     flags: TcpFlags,
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let tcp_len = TCP_HEADER_LEN;
+    let mss = flags.mss.filter(|_| flags.syn);
+    let tcp_len = TCP_HEADER_LEN + mss.map_or(0, |_| MSS_OPTION_LEN);
     let total_len = IP_HEADER_LEN + tcp_len + payload.len();
     let ip_len = u16::try_from(total_len).map_err(|_| {
         io::Error::new(
@@ -615,6 +633,10 @@ fn encode_tcp(
     tcp[12] = ((tcp_len / 4) as u8) << 4;
     tcp[13] = u8::from(flags.fin) | (u8::from(flags.syn) << 1) | (u8::from(ack.is_some()) << 4);
     tcp[14..16].copy_from_slice(&window.to_be_bytes());
+    if let Some(mss) = mss {
+        let [high, low] = mss.to_be_bytes();
+        tcp[TCP_HEADER_LEN..tcp_len].copy_from_slice(&[2, MSS_OPTION_LEN as u8, high, low]);
+    }
     tcp[tcp_len..].copy_from_slice(payload);
     let checksum = tcp_checksum_ipv4(key.local_ip, key.remote_ip, tcp);
     tcp[16..18].copy_from_slice(&checksum.to_be_bytes());
@@ -767,6 +789,30 @@ mod tests {
     #[test]
     fn effective_mss_supports_small_valid_mtu() {
         assert_eq!(effective_mss(1000, 41).unwrap(), 1);
+    }
+
+    #[test]
+    fn mss_is_encoded_on_syn_and_syn_ack() {
+        let mss = local_mss(1500).unwrap();
+        for ack in [None, Some(20)] {
+            let flags = TcpFlags { syn: true, mss: Some(mss), ..TcpFlags::default() };
+            let packet = encode_tcp(key(), 10, ack, 1000, flags, &[]).unwrap();
+            let ip = Ipv4HeaderSlice::from_slice(&packet).unwrap();
+            let bytes = ipv4_payload(&ip, &packet).unwrap();
+            let tcp = tcp_header(key().local_ip, key().remote_ip, bytes).unwrap();
+            assert!(tcp.syn());
+            assert_eq!(tcp.ack(), ack.is_some());
+            assert_eq!(bytes.len(), TCP_HEADER_LEN + MSS_OPTION_LEN);
+            assert_eq!(advertised_mss(&tcp), 1460);
+        }
+    }
+
+    #[test]
+    fn mss_respects_the_ipv4_length_limit() {
+        assert_eq!(
+            local_mss(100_000).unwrap() as usize + IP_HEADER_LEN + TCP_HEADER_LEN,
+            usize::from(u16::MAX),
+        );
     }
 
     /// Create a registered passive connection without a TUN interface.
