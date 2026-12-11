@@ -5,7 +5,61 @@ use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
 
 pub const INITIAL_RTO: Duration = Duration::from_secs(1);
+const MIN_RTO: Duration = Duration::from_secs(1);
+const MAX_RTO: Duration = Duration::from_secs(60);
+const CLOCK_GRANULARITY: Duration = Duration::from_millis(1);
 
+/// Estimates the retransmission timeout using measured round-trip times.
+struct RtoEstimator {
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    rto: Duration,
+}
+
+impl RtoEstimator {
+    fn new() -> Self {
+        Self {
+            srtt: None,
+            rttvar: Duration::ZERO,
+            rto: INITIAL_RTO,
+        }
+    }
+
+    /// Updates the timeout using an unambiguous RTT measurement.
+    fn update(&mut self, sample: Duration) {
+        match self.srtt {
+            Some(srtt) => {
+                let error = if srtt >= sample {
+                    srtt - sample
+                } else {
+                    sample - srtt
+                };
+
+                self.rttvar = self.rttvar.mul_f64(0.75) + error.mul_f64(0.25);
+
+                self.srtt = Some(srtt.mul_f64(0.875) + sample.mul_f64(0.125));
+            }
+            None => {
+                self.srtt = Some(sample);
+                self.rttvar = sample / 2;
+            }
+        }
+
+        self.rto =
+            (self.srtt.unwrap() + CLOCK_GRANULARITY.max(self.rttvar * 4)).clamp(MIN_RTO, MAX_RTO);
+    }
+
+    /// Applies exponential backoff after a retransmission.
+    fn backoff(&mut self) {
+        self.rto = (self.rto * 2).min(MAX_RTO);
+    }
+}
+
+/// Tracks a segment until its sequence range is acknowledged.
+struct RttSample {
+    end_seq: u32,
+    sent_at: Instant,
+}
 #[derive(Debug, Clone)]
 pub struct OutgoingSegment {
     pub sequence_number: u32,
@@ -46,6 +100,9 @@ pub struct SendState {
     close_queued: bool,
     fin_seq: Option<u32>,
     flight: Option<FlightTimer>,
+    rto: RtoEstimator,
+    rtt_sample: Option<RttSample>,
+    rtt_blocked_until: Option<u32>,
 }
 
 impl SendState {
@@ -63,6 +120,9 @@ impl SendState {
             close_queued: false,
             fin_seq: None,
             flight: None,
+            rto: RtoEstimator::new(),
+            rtt_sample: None,
+            rtt_blocked_until: None,
         }
     }
 
@@ -123,6 +183,15 @@ impl SendState {
         self.snd_nxt = self
             .snd_nxt
             .wrapping_add(count as u32 + u32::from(segment.fin));
+
+        // Measure one outstanding segment at a time.
+        if self.rtt_sample.is_none() && self.rtt_blocked_until.is_none() {
+            self.rtt_sample = Some(RttSample {
+                end_seq: self.snd_nxt,
+                sent_at: now,
+            });
+        }
+
         self.update_timers(now, false);
         Some(segment)
     }
@@ -146,7 +215,23 @@ impl SendState {
             self.window_seq = seq;
             self.window_ack = ack;
         }
+        // Only measure RTT when an ACK covers a segment
+        // that has not been retransmitted.
+        if advanced > 0 {
+            if let Some(sample) = &self.rtt_sample {
+                if !sequence_before(ack, sample.end_seq) {
+                    self.rto
+                        .update(now.saturating_duration_since(sample.sent_at));
+                    self.rtt_sample = None;
+                }
+            }
 
+            if let Some(end_seq) = self.rtt_blocked_until {
+                if !sequence_before(ack, end_seq) {
+                    self.rtt_blocked_until = None;
+                }
+            }
+        }
         let data_acked = advanced.min(self.send_buffer.len());
         self.send_buffer.drain(..data_acked);
         self.snd_una = ack;
@@ -158,19 +243,23 @@ impl SendState {
         true
     }
 
+    /// Maintain the retransmission timer for outstanding data.
+    /// Restart it only when an ACK advances or a new flight begins.
     fn update_timers(&mut self, now: Instant, advanced: bool) {
         if self.bytes_in_flight() == 0 {
             self.flight = None;
         } else if advanced || self.flight.is_none() {
             self.flight = Some(FlightTimer {
-                retry_at: now + INITIAL_RTO,
+                retry_at: now + self.rto.rto,
                 expires_at: now + UNACKNOWLEDGED_TIMEOUT,
             });
         }
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.flight.as_ref().map(|timer| timer.retry_at.min(timer.expires_at))
+        self.flight
+            .as_ref()
+            .map(|timer| timer.retry_at.min(timer.expires_at))
     }
 
     /// Retransmit the oldest outstanding sequence number.
@@ -187,7 +276,15 @@ impl SendState {
         if now < flight.retry_at {
             return Ok(None);
         }
-        flight.retry_at = now + INITIAL_RTO;
+        // Karn's algorithm: ACKs covering retransmitted data
+        // cannot provide an unambiguous RTT measurement.
+        self.rtt_sample = None;
+        self.rtt_blocked_until = Some(self.snd_nxt);
+
+        // Exponential backoff gives slow or lossy links
+        // more time to acknowledge outstanding data.
+        self.rto.backoff();
+        flight.retry_at = now + self.rto.rto;
 
         let count = self
             .bytes_in_flight()
@@ -199,7 +296,6 @@ impl SendState {
             payload: self.send_buffer.range(..count).copied().collect(),
         }))
     }
-
 }
 
 /// Compare sequence numbers across the 32-bit wrap point.
@@ -440,6 +536,80 @@ mod tests {
         assert_eq!(state.buffered_bytes(), 0);
         assert!(state.deadline().is_none());
     }
+    #[test]
+    fn rto_adapts_to_measured_rtt() {
+        let now = Instant::now();
+        let mut state = SendState::new(100, 1000, 0, 1000);
 
+        state.queue_data(b"abc", now);
+        state.next_segment(now).unwrap();
 
+        let ack_time = now + Duration::from_millis(800);
+        assert!(state.process_ack(0, 104, 1000, ack_time));
+
+        assert_eq!(state.rto.srtt, Some(Duration::from_millis(800)));
+        assert_eq!(state.rto.rttvar, Duration::from_millis(400));
+        assert_eq!(state.rto.rto, Duration::from_millis(2400));
+
+        state.queue_data(b"def", ack_time);
+        state.next_segment(ack_time).unwrap();
+
+        assert_eq!(
+            state.deadline(),
+            Some(ack_time + Duration::from_millis(2400))
+        );
+    }
+    #[test]
+    fn retransmission_uses_exponential_backoff() {
+        let now = Instant::now();
+        let mut state = SendState::new(100, 1000, 0, 1000);
+
+        state.queue_data(b"abc", now);
+        state.next_segment(now).unwrap();
+
+        let first_retry = state.deadline().unwrap();
+        assert_eq!(first_retry, now + Duration::from_secs(1));
+
+        state.retransmission(first_retry).unwrap().unwrap();
+
+        assert_eq!(state.rto.rto, Duration::from_secs(2));
+        assert_eq!(state.deadline(), Some(first_retry + Duration::from_secs(2)));
+
+        let second_retry = state.deadline().unwrap();
+        state.retransmission(second_retry).unwrap().unwrap();
+
+        assert_eq!(state.rto.rto, Duration::from_secs(4));
+        assert_eq!(
+            state.deadline(),
+            Some(second_retry + Duration::from_secs(4))
+        );
+    }
+    #[test]
+    fn retransmitted_segments_do_not_update_rtt() {
+        let now = Instant::now();
+        let mut state = SendState::new(100, 1000, 0, 1000);
+
+        state.queue_data(b"abc", now);
+        state.next_segment(now).unwrap();
+
+        let retry_time = state.deadline().unwrap();
+        state.retransmission(retry_time).unwrap().unwrap();
+
+        let ack_time = retry_time + Duration::from_millis(500);
+        assert!(state.process_ack(0, 104, 1000, ack_time));
+
+        assert!(state.rto.srtt.is_none());
+        assert!(state.rtt_sample.is_none());
+        assert!(state.rtt_blocked_until.is_none());
+        assert_eq!(state.rto.rto, Duration::from_secs(2));
+
+        // A subsequent original transmission can provide a new sample.
+        state.queue_data(b"def", ack_time);
+        state.next_segment(ack_time).unwrap();
+
+        assert!(state.process_ack(0, 107, 1000, ack_time + Duration::from_millis(800)));
+
+        assert_eq!(state.rto.srtt, Some(Duration::from_millis(800)));
+        assert_eq!(state.rto.rto, Duration::from_millis(2400));
+    }
 }
