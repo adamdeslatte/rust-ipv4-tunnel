@@ -9,6 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::sending::SendEvent;
 
+/// Default TCP payload limit for IPv4 peers that omit the MSS option.
+pub const DEFAULT_IPV4_MSS: u16 = 536;
+
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 const RECEIVE_WINDOW: u16 = u16::MAX;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,6 +59,8 @@ pub struct Connection {
     pub server_isn: u32,
     // The peer advertises how many bytes it can accept.
     pub peer_window: u16,
+    /// Maximum TCP payload size advertised by the peer during the handshake.
+    pub peer_mss: u16,
     // The next sequence number we expect from the peer.
     pub rcv_nxt: u32,
     // The next sequence number after everything the writer has sent.
@@ -93,6 +98,7 @@ impl Connection {
             client_isn,
             server_isn,
             peer_window,
+            peer_mss: DEFAULT_IPV4_MSS,
             rcv_nxt: client_isn.wrapping_add(1),
             snd_nxt: server_isn.wrapping_add(1),
             receive_window: RECEIVE_WINDOW,
@@ -116,6 +122,7 @@ impl Connection {
             client_isn: 0,
             server_isn: local_isn,
             peer_window: 0,
+            peer_mss: DEFAULT_IPV4_MSS,
             rcv_nxt: 0,
             snd_nxt: local_isn.wrapping_add(1),
             receive_window: RECEIVE_WINDOW,
@@ -312,7 +319,6 @@ impl Connection {
 
         true
     }
-
 }
 
 /// Manage listeners and look up connections. Drop this lock before doing packet I/O.
@@ -459,7 +465,7 @@ pub async fn close_connections(manager: &SharedManager) -> std::io::Result<()> {
     }
     for connection in &connections {
         let pending = {
-            let mut state = lock(&connection)?;
+            let mut state = lock(connection)?;
             if matches!(state.state, TcpState::SynSent | TcpState::SynReceived) {
                 state.state = TcpState::Closed;
                 Some(state.key)
@@ -478,7 +484,8 @@ pub async fn close_connections(manager: &SharedManager) -> std::io::Result<()> {
         let mut closing = false;
         for connection in &connections {
             let state = lock(connection)?;
-            closing |= !state.stop.is_cancelled() && !matches!(state.state, TcpState::Closed | TcpState::TimeWait);
+            closing |= !state.stop.is_cancelled()
+                && !matches!(state.state, TcpState::Closed | TcpState::TimeWait);
         }
         if !closing {
             break;

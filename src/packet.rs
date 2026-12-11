@@ -1,5 +1,5 @@
 use crate::connection::{
-    lock, Connection, ConnectionKey, SharedConnection, SharedManager, TcpState,
+    lock, Connection, ConnectionKey, SharedConnection, SharedManager, TcpState, DEFAULT_IPV4_MSS,
 };
 use crate::sending::{sender_task, OutgoingSegment, SendEvent, SendState, INITIAL_RTO};
 use etherparse::{Ipv4HeaderSlice, TcpHeaderSlice};
@@ -15,10 +15,37 @@ use tokio_tun::Tun;
 const IP_HEADER_LEN: usize = 20;
 const TCP_HEADER_LEN: usize = 20;
 const TCP_PROTOCOL: u8 = 6;
-const SEND_MSS: u16 = 1000;
 const SYN_RETRIES: usize = 3;
 const SEGMENT_QUEUE_SIZE: usize = 100;
 static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
+
+/// Read the peer's MSS from a SYN or SYN-ACK, using the IPv4 default
+/// when no usable MSS option is present.
+fn advertised_mss(tcp: &TcpHeaderSlice<'_>) -> u16 {
+    for option in tcp.options_iterator() {
+        if let Ok(etherparse::TcpOptionElement::MaximumSegmentSize(mss)) = option {
+            if mss > 0 {
+                return mss;
+            }
+        }
+    }
+    DEFAULT_IPV4_MSS
+}
+
+/// Cap TCP payloads by the peer's MSS and the local interface MTU.
+/// Outgoing data packets use fixed IPv4 and TCP headers without options.
+fn effective_mss(peer_mss: u16, mtu: usize) -> io::Result<u16> {
+    let payload_limit = mtu
+        .checked_sub(IP_HEADER_LEN + TCP_HEADER_LEN)
+        .filter(|limit| *limit > 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUN MTU is too small for TCP payloads",
+            )
+        })?;
+    Ok(usize::from(peer_mss).min(payload_limit) as u16)
+}
 
 /// Return just the IPv4 payload, using the length and checksum from the header.
 pub fn ipv4_payload<'a>(ip: &Ipv4HeaderSlice<'_>, bytes: &'a [u8]) -> Option<&'a [u8]> {
@@ -64,15 +91,15 @@ pub async fn handle_tcp(
         if let Some(connection) = existing {
             let retry = {
                 let state = lock(&connection)?;
-                let retry = state.state == TcpState::SynReceived && state.client_isn == seq;
-                retry
+                state.state == TcpState::SynReceived && state.client_isn == seq
             };
             if retry {
                 send_handshake(tun, &connection).await?;
             }
         } else {
-            let pending =
+            let mut pending =
                 Connection::new_pending(key, seq, rand::thread_rng().next_u32(), tcp.window_size());
+            pending.peer_mss = advertised_mss(&tcp);
             let connection = lock(manager)?.insert_pending(pending);
             if let Some(connection) = connection {
                 start_handshake(tun, manager, &connection).await?;
@@ -93,6 +120,7 @@ pub async fn handle_tcp(
         let reply = {
             let mut state = lock(&connection)?;
             if state.receive_syn_ack(seq, ack, tcp.window_size()) {
+                state.peer_mss = advertised_mss(&tcp);
                 Some((
                     true,
                     state.snd_nxt,
@@ -325,13 +353,15 @@ fn start_connection_io(
 ) -> io::Result<()> {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (segment_tx, mut segment_rx) = mpsc::channel::<OutgoingSegment>(SEGMENT_QUEUE_SIZE);
+    // Query the interface before taking the per-connection lock.
+    let mtu = tun.mtu().map_err(io::Error::other)? as usize;
     let (key, send_state, stop) = {
         let state = lock(connection)?;
         let send_state = SendState::new(
             state.server_isn,
             state.peer_window,
             state.rcv_nxt.wrapping_sub(1),
-            SEND_MSS,
+            effective_mss(state.peer_mss, mtu)?,
         );
         (state.key, send_state, state.stop.clone())
     };
@@ -492,11 +522,11 @@ fn tcp_checksum_ipv4(source: Ipv4Addr, destination: Ipv4Addr, tcp_segment: &[u8]
 
 fn checksum_sum(bytes: &[u8]) -> u32 {
     let mut sum = 0;
-    let mut chunks = bytes.chunks_exact(2);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    for chunk in chunks {
         sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = remainder.first() {
         sum += (last as u32) << 8;
     }
     sum
@@ -559,7 +589,72 @@ mod tests {
                 key().remote_ip,
                 &tcp_packet[IP_HEADER_LEN..]
             )
-                .is_none());
+            .is_none());
         }
+    }
+
+    /// Construct a TCP SYN header with optional MSS information.
+    fn syn_with_mss(mss: Option<u16>) -> Vec<u8> {
+        let header_len = if mss.is_some() { 24 } else { 20 };
+        let mut header = vec![0u8; header_len];
+
+        // Set the TCP data offset and SYN flag.
+        header[12] = ((header_len / 4) as u8) << 4;
+        header[13] = 0x02;
+
+        if let Some(value) = mss {
+            // TCP MSS option: kind 2, length 4.
+            header[20] = 2;
+            header[21] = 4;
+            header[22..24].copy_from_slice(&value.to_be_bytes());
+        }
+
+        header
+    }
+
+    #[test]
+    fn peer_advertised_mss_is_recognized() {
+        let bytes = syn_with_mss(Some(1200));
+        let tcp = TcpHeaderSlice::from_slice(&bytes).unwrap();
+
+        assert_eq!(advertised_mss(&tcp), 1200);
+    }
+
+    #[test]
+    fn missing_mss_uses_ipv4_default() {
+        let bytes = syn_with_mss(None);
+        let tcp = TcpHeaderSlice::from_slice(&bytes).unwrap();
+
+        assert_eq!(advertised_mss(&tcp), DEFAULT_IPV4_MSS);
+        assert_eq!(advertised_mss(&tcp), 536);
+    }
+
+    #[test]
+    fn zero_mss_uses_ipv4_default() {
+        let bytes = syn_with_mss(Some(0));
+        let tcp = TcpHeaderSlice::from_slice(&bytes).unwrap();
+
+        assert_eq!(advertised_mss(&tcp), DEFAULT_IPV4_MSS);
+    }
+
+    #[test]
+    fn effective_mss_respects_smaller_peer_limit() {
+        assert_eq!(effective_mss(500, 1500).unwrap(), 500);
+    }
+
+    #[test]
+    fn effective_mss_respects_local_mtu() {
+        assert_eq!(effective_mss(2000, 1500).unwrap(), 1460);
+    }
+
+    #[test]
+    fn effective_mss_rejects_insufficient_mtu() {
+        assert!(effective_mss(1000, 40).is_err());
+        assert!(effective_mss(1000, 20).is_err());
+    }
+
+    #[test]
+    fn effective_mss_supports_small_valid_mtu() {
+        assert_eq!(effective_mss(1000, 41).unwrap(), 1);
     }
 }

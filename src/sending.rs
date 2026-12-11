@@ -170,7 +170,9 @@ impl SendState {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.flight.as_ref().map(|timer| timer.retry_at.min(timer.expires_at))
+        self.flight
+            .as_ref()
+            .map(|timer| timer.retry_at.min(timer.expires_at))
     }
 
     /// Retransmit the oldest outstanding sequence number.
@@ -199,7 +201,6 @@ impl SendState {
             payload: self.send_buffer.range(..count).copied().collect(),
         }))
     }
-
 }
 
 /// Compare sequence numbers across the 32-bit wrap point.
@@ -441,5 +442,46 @@ mod tests {
         assert!(state.deadline().is_none());
     }
 
+    #[test]
+    fn outgoing_segments_respect_negotiated_mss() {
+        let now = Instant::now();
+        let mut state = SendState::new(1000, 5000, 0, 536);
 
+        state.queue_data(&vec![42; 1500], now);
+
+        let first = state.next_segment(now).unwrap();
+        let second = state.next_segment(now).unwrap();
+        let third = state.next_segment(now).unwrap();
+
+        assert_eq!(first.payload.len(), 536);
+        assert_eq!(second.payload.len(), 536);
+        assert_eq!(third.payload.len(), 428);
+
+        assert_eq!(first.sequence_number, 1001);
+        assert_eq!(second.sequence_number, 1537);
+        assert_eq!(third.sequence_number, 2073);
+
+        assert!(state.next_segment(now).is_none());
+        assert_eq!(state.bytes_in_flight(), 1500);
+    }
+
+    #[test]
+    fn retransmitted_segments_respect_negotiated_mss() {
+        let now = Instant::now();
+        let mut state = SendState::new(1000, 5000, 0, 300);
+
+        state.queue_data(&vec![42; 1000], now);
+
+        let original = state.next_segment(now).unwrap();
+        assert_eq!(original.payload.len(), 300);
+
+        let retry = state
+            .retransmission(state.deadline().unwrap())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(retry.payload.len(), 300);
+        assert_eq!(retry.sequence_number, original.sequence_number);
+        assert_eq!(retry.payload, original.payload);
+    }
 }
