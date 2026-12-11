@@ -2,7 +2,7 @@ use super::{OutgoingSegment, SendState, MAX_RTO};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Ask for a window update while queued data or a FIN is blocked by a zero window.
+/// probe a zero window when data or a FIN is waiting
 #[derive(Default)]
 pub(super) struct PersistTimer {
     pending: Option<Probe>,
@@ -11,17 +11,17 @@ pub(super) struct PersistTimer {
 struct Probe {
     deadline: Instant,
     interval: Duration,
-    /// Sequence number of a probe byte that has entered the send sequence space.
+    /// sequence number already assigned to the probe byte
     byte_sequence: Option<u32>,
 }
 
 impl PersistTimer {
-    /// Return the next probe deadline, or restart the normal send timer when the window opens.
+    /// get the next probe time or restart the retry timer if the window reopened
     pub(super) fn update(&mut self, state: &mut SendState, now: Instant) -> Option<Instant> {
         let fin_pending =
             state.close_queued && (state.fin_seq.is_none() || state.bytes_in_flight() > 0);
         if state.snd_wnd == 0 && (!state.send_buffer.is_empty() || fin_pending) {
-            // Start with the current adaptive RTO, then back off on the probe timer.
+            // use the current RTO before backing off the probe timer
             let interval = state.rto.rto;
             return Some(
                 self.pending
@@ -35,13 +35,13 @@ impl PersistTimer {
         }
 
         if self.pending.take().is_some() && state.snd_wnd > 0 {
-            // The old retransmission deadline may have passed while probing.
+            // the retry deadline may have passed while the window was closed
             state.update_timers(now, true);
         }
         None
     }
 
-    /// Send one probe and back off before asking for another window update.
+    /// send a probe and wait longer before sending another
     pub(super) fn next_probe(
         &mut self,
         state: &mut SendState,
@@ -56,7 +56,7 @@ impl PersistTimer {
 
         if let Some(&byte) = state.send_buffer.front() {
             if state.bytes_in_flight() == 0 {
-                // The peer may accept this byte if the window reopened and its update was lost.
+                // the peer can ACK this byte if its window already reopened
                 probe.byte_sequence = Some(state.snd_una);
                 state.snd_nxt = state.snd_nxt.wrapping_add(1);
             }
@@ -69,8 +69,8 @@ impl PersistTimer {
             }
         }
 
-        // An ACK just before the window asks a reply without retransmitting
-        // a segment that the regular sender may still be timing.
+        // use an old sequence number to ask for a window update
+        // so the sender can keep timing outstanding data
         Some(OutgoingSegment {
             sequence_number: state.snd_una.wrapping_sub(1),
             payload: Vec::new(),
@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(retry.sequence_number, first.sequence_number);
         assert_eq!(retry.payload, first.payload);
 
-        // The window-opening ACK was lost. This ACK is the reply to the probe.
+        // simulate a lost window update and use the probe ACK to resume
         event_tx.send(ack(103, 2)).unwrap();
         let resumed = next_segment(&mut segment_rx).await;
         assert_eq!(resumed.sequence_number, 103);

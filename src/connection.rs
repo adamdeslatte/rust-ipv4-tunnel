@@ -32,7 +32,7 @@ pub fn lock<T>(value: &Mutex<T>) -> io::Result<MutexGuard<'_, T>> {
         .map_err(|_| io::Error::other("TCP state lock poisoned"))
 }
 
-/// The four addresses and ports that identify a TCP connection.
+/// local and remote IP addresses and ports that identify a connection
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionKey {
     pub local_ip: Ipv4Addr,
@@ -41,7 +41,7 @@ pub struct ConnectionKey {
     pub remote_port: u16,
 }
 
-/// The current phase of the TCP handshake, data transfer, or teardown.
+/// where the connection is in setup transfer or close
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpState {
     SynSent,
@@ -56,20 +56,20 @@ pub enum TcpState {
     Closed,
 }
 
-/// State shared by the packet listener and the writer for one socket.
+/// socket state shared by the packet listener and writer
 #[derive(Debug)]
 pub struct Connection {
     pub key: ConnectionKey,
-    // These are the initial sequence numbers of the peer and this endpoint.
+    // initial sequence numbers for the peer and the local socket
     pub client_isn: u32,
     pub server_isn: u32,
-    // The peer advertises how many bytes it can accept.
+    // how many bytes the peer can receive
     pub peer_window: u16,
     /// Maximum TCP payload size advertised by the peer during the handshake.
     pub peer_mss: u16,
-    // The next sequence number we expect from the peer.
+    // next sequence number expected from the peer
     pub rcv_nxt: u32,
-    // The next sequence number after everything the writer has sent.
+    // next sequence number after the last segment sent
     pub snd_nxt: u32,
     pub receive_window: u16,
     pub state: TcpState,
@@ -77,9 +77,9 @@ pub struct Connection {
     pub event_tx: Option<mpsc::UnboundedSender<SendEvent>>,
     pub initiated_locally: bool,
     pub fin_seq: Option<u32>,
-    // A queued close prevents new sends while earlier data drains.
+    // stop accepting new data while queued bytes drain
     pub close_queued: bool,
-    // Removing the connection wakes its sender, writer, and timers.
+    // removing a connection wakes its sender writer and timers
     pub stop: CancellationToken,
     pub handshake_done: CancellationToken,
     /// Deadline after which a TIME-WAIT connection can be removed.
@@ -94,7 +94,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Create a connection for an incoming SYN on a listening port.
+    /// create a pending connection for a SYN on a listening port
     pub fn new_pending(
         key: ConnectionKey,
         client_isn: u32,
@@ -124,7 +124,7 @@ impl Connection {
         }
     }
 
-    /// Create a connection that is waiting for a SYN-ACK.
+    /// create a connection waiting for a SYN-ACK
     pub fn new_active(key: ConnectionKey, local_isn: u32) -> Self {
         Self {
             key,
@@ -149,7 +149,7 @@ impl Connection {
         }
     }
 
-    /// Validate the acknowledgment of our SYN and record the peer sequence number.
+    /// check that the peer ACKed our SYN and save its sequence number
     pub fn receive_syn_ack(&mut self, seq: u32, ack: u32, window: u16) -> bool {
         if self.state != TcpState::SynSent || ack != self.server_isn.wrapping_add(1) {
             return false;
@@ -162,12 +162,12 @@ impl Connection {
         true
     }
 
-    /// Send is allowed until the application queues a close, even after a peer FIN.
+    /// allow sends until a close is queued even if the peer sent a FIN
     pub fn can_send(&self) -> bool {
         !self.close_queued && matches!(self.state, TcpState::Established | TcpState::CloseWait)
     }
 
-    /// The peer can send until we consume its FIN, even after we send our own.
+    /// keep receiving until we process the peer FIN even after sending our own
     pub fn receive_open(&self) -> bool {
         matches!(
             self.state,
@@ -175,7 +175,7 @@ impl Connection {
         )
     }
 
-    /// Put application bytes in the sender's queue before a close can be queued.
+    /// queue data while the local send direction is open
     pub fn queue_data(&self, data: &[u8]) -> bool {
         self.can_send()
             && self
@@ -184,7 +184,7 @@ impl Connection {
             .is_some_and(|tx| tx.send(SendEvent::QueueData(data.to_vec())).is_ok())
     }
 
-    /// Queue the FIN on the same channel as application data so it follows those bytes.
+    /// queue FIN on the data channel so it follows queued bytes
     pub fn queue_close(&mut self) -> bool {
         if !self.can_send() {
             return false;
@@ -280,7 +280,7 @@ impl Connection {
         false
     }
 
-    /// Record the FIN that the sender sequenced after all queued data.
+    /// record the FIN after the sender assigns its sequence number
     pub fn begin_close(&mut self, fin_seq: u32) {
         let next_state = match self.state {
             TcpState::Established => TcpState::FinWait1,
@@ -352,7 +352,7 @@ impl Connection {
     }
 }
 
-/// Manage listeners and look up connections. Drop this lock before doing packet I/O.
+/// track listeners and sockets and release the lock before packet I/O
 #[derive(Debug)]
 pub struct TcpManager {
     listeners: HashSet<u16>,
@@ -428,7 +428,7 @@ impl TcpManager {
         Ok(Some(socket_id))
     }
 
-    /// Take a snapshot for exit so each socket can close outside the manager lock.
+    /// collect sockets for shutdown so they can close outside the manager lock
     pub fn shutdown_connections(&mut self) -> Vec<SharedConnection> {
         self.listeners.clear();
         self.connections.values().cloned().collect()
@@ -438,7 +438,7 @@ impl TcpManager {
         self.connections.is_empty()
     }
 
-    /// Remove this connection only if its tuple still points to the same socket.
+    /// remove the socket only if it still owns this tuple
     pub fn remove_connection(
         &mut self,
         key: &ConnectionKey,
@@ -462,7 +462,7 @@ impl TcpManager {
         Ok(())
     }
 
-    /// Allocate the next free ephemeral port without scanning the connection table.
+    /// take the next free ephemeral port from the port set
     pub fn create_active(
         &mut self,
         local_ip: Ipv4Addr,
@@ -492,7 +492,7 @@ impl TcpManager {
     }
 }
 
-/// Queue the remaining closes and wait for sockets that were already closing.
+/// queue remaining closes and wait for any already in progress
 pub async fn close_connections(manager: &SharedManager) -> std::io::Result<()> {
     let connections = lock(manager)?.shutdown_connections();
     if !connections.is_empty() {
@@ -515,7 +515,7 @@ pub async fn close_connections(manager: &SharedManager) -> std::io::Result<()> {
     }
 
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-    // Keep the listener running through TIME-WAIT so it can ACK retransmitted FINs.
+    // keep the listener running in TIME-WAIT to ACK duplicate FINs
     while !lock(manager)?.is_empty() {
         if Instant::now() >= deadline {
             return Err(std::io::Error::new(

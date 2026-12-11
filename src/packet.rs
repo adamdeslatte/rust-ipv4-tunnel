@@ -40,7 +40,7 @@ fn effective_mss(peer_mss: u16, mtu: usize) -> io::Result<u16> {
     Ok(peer_mss.min(local_mss(mtu)?))
 }
 
-/// Calculate the largest payload the TUN interface can carry in one IPv4 TCP packet.
+/// get the max TCP payload from the TUN MTU
 fn local_mss(mtu: usize) -> io::Result<u16> {
     let payload_limit = mtu
         .min(usize::from(u16::MAX))
@@ -60,11 +60,11 @@ fn interface_mtu(tun: &Tun) -> io::Result<usize> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
-/// Return just the IPv4 payload, using the length and checksum from the header.
+/// check the IPv4 checksum and return the payload within the declared length
 pub fn ipv4_payload<'a>(ip: &Ipv4HeaderSlice<'_>, bytes: &'a [u8]) -> Option<&'a [u8]> {
     let header = ip.slice();
     let flags_and_offset = u16::from_be_bytes([header[6], header[7]]);
-    // The more-fragments flag and the fragment offset both require reassembly.
+    // skip packets with the more fragments flag or a nonzero fragment offset
     if flags_and_offset & 0x3fff != 0 || internet_checksum(header, 0) != 0 {
         return None;
     }
@@ -72,7 +72,7 @@ pub fn ipv4_payload<'a>(ip: &Ipv4HeaderSlice<'_>, bytes: &'a [u8]) -> Option<&'a
     bytes.get(header.len()..total_len)
 }
 
-/// Validate a TCP segment before using its tuple, sequence numbers, or payload.
+/// check the TCP checksum before passing the segment to the connection
 pub fn tcp_header<'a>(
     source: Ipv4Addr,
     destination: Ipv4Addr,
@@ -84,7 +84,7 @@ pub fn tcp_header<'a>(
     TcpHeaderSlice::from_slice(bytes).ok()
 }
 
-/// Handle SYN, ACK, and FIN for the socket identified by this packet.
+/// handle SYN ACK and FIN for this socket
 pub async fn handle_tcp(
     tun: &Arc<Tun>,
     manager: &SharedManager,
@@ -99,7 +99,7 @@ pub async fn handle_tcp(
     let seq = tcp.sequence_number();
     let ack = tcp.acknowledgment_number();
 
-    // An initial SYN creates a pending connection only on a listening port.
+    // start a pending socket for a SYN on a listening port
     if tcp.syn() && !tcp.ack() {
         if let Some(connection) = existing {
             let retry = {
@@ -129,7 +129,7 @@ pub async fn handle_tcp(
     }
 
     if tcp.syn() {
-        // A duplicate SYN-ACK means the final ACK may need to be sent again.
+        // resend the final ACK if the peer repeats its SYN-ACK
         let reply = {
             let mut state = lock(&connection)?;
             if state.receive_syn_ack(seq, ack, tcp.window_size()) {
@@ -263,7 +263,7 @@ pub async fn handle_tcp(
     }
 
     if !delivered.is_empty() {
-        // TCP may split a multibyte character across segments.
+        // write raw bytes since a character can be split across segments
         let mut stdout = io::stdout().lock();
         stdout.write_all(&delivered)?;
         stdout.flush()?;
@@ -369,7 +369,7 @@ async fn send_handshake(tun: &Tun, connection: &SharedConnection) -> io::Result<
     let mss = local_mss(interface_mtu(tun)?)?;
     let flags = TcpFlags {
         syn: true,
-        // The SYN itself needs space for the four-byte option.
+        // leave room for the four byte MSS option in a SYN
         mss: (usize::from(mss) >= MSS_OPTION_LEN).then_some(mss),
         ..TcpFlags::default()
     };
@@ -464,14 +464,14 @@ where
             return Err(error);
         }
 
-        // Allow more time after each retransmitted SYN or SYN-ACK.
+        // wait longer after each handshake retry
         delay *= 2;
     }
 
     Ok(())
 }
 
-/// Start the existing sender and writer pair after the three-way handshake.
+/// start the sender and writer after the handshake
 fn start_connection_io(
     tun: &Arc<Tun>,
     manager: &SharedManager,
@@ -526,7 +526,7 @@ fn start_connection_io(
                         if state.state == TcpState::Closed {
                             break;
                         }
-                        // Only this socket's lock is needed to update sequence and ACK values.
+                        // use this socket lock to update the sequence number and read the ACK
                         if segment.fin && state.fin_seq.is_none() {
                             state.begin_close(segment.sequence_number);
                         } else {
@@ -557,7 +557,7 @@ fn start_connection_io(
 struct TcpFlags {
     syn: bool,
     fin: bool,
-    /// The local MSS option sent with a SYN or SYN-ACK.
+    /// local MSS advertised in SYN and SYN-ACK packets
     mss: Option<u16>,
 }
 
@@ -591,7 +591,7 @@ async fn send_tcp_packet(
     Ok(())
 }
 
-/// Build the IPv4 and TCP headers, then calculate their checksums.
+/// build the IPv4 and TCP headers and fill in both checksums
 fn encode_tcp(
     key: ConnectionKey,
     seq: u32,
@@ -643,7 +643,7 @@ fn encode_tcp(
     Ok(packet)
 }
 
-/// Include the IPv4 addresses, protocol, and TCP length in the TCP checksum.
+/// add the IPv4 addresses protocol and TCP length to the TCP checksum
 fn tcp_checksum_ipv4(source: Ipv4Addr, destination: Ipv4Addr, tcp_segment: &[u8]) -> u16 {
     let mut pseudo = [0u8; 12];
     pseudo[..4].copy_from_slice(&source.octets());
@@ -665,7 +665,7 @@ fn checksum_sum(bytes: &[u8]) -> u32 {
     sum
 }
 
-/// Fold the 16-bit words using one's complement arithmetic.
+/// fold the sum to 16 bits and flip the bits
 fn internet_checksum(bytes: &[u8], initial_sum: u32) -> u16 {
     let mut sum = initial_sum + checksum_sum(bytes);
     while (sum >> 16) != 0 {

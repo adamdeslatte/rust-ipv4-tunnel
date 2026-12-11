@@ -69,7 +69,7 @@ pub struct OutgoingSegment {
     pub fin: bool,
 }
 
-/// Application data and close requests share a queue with the ACKs from the listener.
+/// sender events for data close requests and incoming ACKs
 #[derive(Debug)]
 pub enum SendEvent {
     QueueData(Vec<u8>),
@@ -88,16 +88,16 @@ struct FlightTimer {
     expires_at: Instant,
 }
 
-/// Track the send window and all bytes still waiting to be sent or acknowledged.
+/// track the send window and bytes waiting to be sent or acknowledged
 pub struct SendState {
-    // SND.UNA is the first unacknowledged sequence. SND.NXT is the next one to send.
+    // SND.UNA is the oldest unacked sequence and SND.NXT is the next to send
     snd_una: u32,
     snd_nxt: u32,
     snd_wnd: u16,
     window_seq: u32,
     window_ack: u32,
     mss: usize,
-    // The front holds the oldest unacknowledged byte, followed by any unsent bytes.
+    // unacked bytes come first and unsent bytes go at the back
     send_buffer: VecDeque<u8>,
     close_queued: bool,
     fin_seq: Option<u32>,
@@ -108,7 +108,7 @@ pub struct SendState {
 }
 
 impl SendState {
-    /// Start one sequence number past our SYN, with the peer's window and MSS.
+    /// start after the SYN using the peer window and MSS
     pub fn new(server_isn: u32, window: u16, window_seq: u32, mss: u16) -> Self {
         let next_seq = server_isn.wrapping_add(1);
         Self {
@@ -135,7 +135,7 @@ impl SendState {
         }
     }
 
-    /// The FIN follows the last queued byte, even if that byte still needs a window update.
+    /// queue FIN behind any data still waiting for a window update
     pub fn queue_close(&mut self, now: Instant) {
         self.close_queued = true;
         self.update_timers(now, false);
@@ -160,7 +160,7 @@ impl SendState {
                 || (self.close_queued && self.fin_seq.is_none()))
     }
 
-    /// Assign sequence numbers only as the peer's window allows.
+    /// assign sequence numbers as space opens in the send window
     pub fn next_segment(&mut self, now: Instant) -> Option<OutgoingSegment> {
         if !self.can_send() {
             return None;
@@ -198,7 +198,7 @@ impl SendState {
         Some(segment)
     }
 
-    /// Apply a cumulative ACK to the bytes and FIN it covers.
+    /// apply one ACK to all the data and FIN it covers
     pub fn process_ack(&mut self, seq: u32, ack: u32, window: u16, now: Instant) -> bool {
         if sequence_before(ack, self.snd_una) {
             return false;
@@ -209,7 +209,7 @@ impl SendState {
             return false;
         }
 
-        // An older segment must not overwrite a newer window advertisement.
+        // use the latest window advertisement
         if sequence_before(self.window_seq, seq)
             || (seq == self.window_seq && !sequence_before(ack, self.window_ack))
         {
@@ -264,7 +264,7 @@ impl SendState {
             .map(|timer| timer.retry_at.min(timer.expires_at))
     }
 
-    /// Retransmit the oldest outstanding sequence number.
+    /// retry the oldest unacked sequence
     pub fn retransmission(&mut self, now: Instant) -> io::Result<Option<OutgoingSegment>> {
         let Some(flight) = &mut self.flight else {
             return Ok(None);
@@ -300,12 +300,12 @@ impl SendState {
     }
 }
 
-/// Compare sequence numbers across the 32-bit wrap point.
+/// compare sequence numbers even when they wrap
 fn sequence_before(left: u32, right: u32) -> bool {
     (left.wrapping_sub(right) as i32) < 0
 }
 
-/// Turn queued application bytes into segments and retry them until the peer ACKs them.
+/// send queued bytes and retry until the peer ACKs them
 pub async fn sender_task(
     mut state: SendState,
     mut event_rx: mpsc::UnboundedReceiver<SendEvent>,

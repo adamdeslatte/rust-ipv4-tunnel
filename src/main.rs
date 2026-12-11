@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .packet_info(false)
             .up()
             .address(Ipv4Addr::new(10, 0, 0, 0))
-            .destination(STACK_IP) // If this is the server, then the dest ip is the server ip
+            .destination(STACK_IP) // use the stack IP as the TUN peer address
             .broadcast(Ipv4Addr::BROADCAST)
             .netmask(Ipv4Addr::new(255, 255, 255, 0))
             .try_build()
@@ -67,7 +67,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut handle =
         tokio::spawn(async move { packet_listener(tun_clone, packet_manager).await });
 
-    // Keep the packet listener running while the command loop waits for closes.
+    // wait for closes while the listener still handles packets
     tokio::select! {
         result = stdin_listener(tun, manager) => {
             handle.abort();
@@ -76,7 +76,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         result = &mut handle => {
             if let Err(error) = result? {
                 eprintln!("Packet listener stopped: {}", error);
-                // Tokio cannot cancel an interactive stdin read during runtime shutdown.
+                // Tokio can block on stdin even after the packet listener stops
                 std::process::exit(1);
             }
         }
@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Read commands while the packet listener handles incoming traffic.
+/// read commands while the packet listener handles traffic
 async fn stdin_listener(
     tun: Arc<Tun>,
     manager: SharedManager,
@@ -93,7 +93,7 @@ async fn stdin_listener(
 
     while let Some(input) = stdin.next().await {
         let input = input?;
-        // Split the string into three args. The rest of a send command is its data.
+        // split into a command and two args with send data in the last arg
         let mut parts = input.splitn(3, char::is_whitespace);
         let command = parts.next().unwrap_or("").to_ascii_lowercase();
         let arg1 = parts.next().unwrap_or("").trim();
@@ -173,12 +173,12 @@ async fn stdin_listener(
     Ok(())
 }
 
-/// Read IPv4 packets from the TUN interface and pass valid TCP segments to the connection.
+/// read packets from TUN and pass valid TCP segments to the connection
 async fn packet_listener(
     tun: Arc<Tun>,
     manager: SharedManager,
 ) -> std::io::Result<()> {
-    // A TUN read contains an IP packet. Leave room for any IPv4 total length.
+    // leave room for the largest IPv4 packet
     let mut buf = vec![0u8; u16::MAX as usize];
 
     loop {
