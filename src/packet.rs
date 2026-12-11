@@ -177,7 +177,7 @@ pub async fn handle_tcp(
         start_connection_io(tun, manager, &connection)?;
     }
 
-    let (delivered, reply, peer_closed, new_state) = {
+    let (delivered, reply, peer_closed, new_state, entered_time_wait) = {
         let mut state = lock(&connection)?;
         let previous = state.state;
         let fin_seq = seq.wrapping_add(payload.len() as u32);
@@ -187,7 +187,12 @@ pub async fn handle_tcp(
         let mut peer_closed = false;
         let reply = match previous {
             TcpState::SynSent | TcpState::SynReceived | TcpState::Closed => false,
-            TcpState::TimeWait => duplicate_fin,
+            TcpState::TimeWait => {
+                if duplicate_fin && ack == state.snd_nxt {
+                    state.restart_time_wait();
+                }
+                duplicate_fin
+            }
             _ => {
                 let window = u32::from(state.advertised_receive_window());
                 let length = payload.len() as u32 + u32::from(tcp.fin());
@@ -231,8 +236,19 @@ pub async fn handle_tcp(
             }),
             peer_closed,
             state.state,
+            previous != TcpState::TimeWait && state.state == TcpState::TimeWait,
         )
     };
+
+    // Start cleanup before packet I/O so an ACK write failure cannot leak the socket.
+    if entered_time_wait {
+        let (manager, connection) = (manager.clone(), connection.clone());
+        tokio::spawn(async move {
+            if let Err(error) = expire_time_wait(&manager, &connection).await {
+                eprintln!("TIME-WAIT cleanup failed: {}", error);
+            }
+        });
+    }
 
     if !delivered.is_empty() {
         // TCP may split a multibyte character across segments.
@@ -253,6 +269,50 @@ pub async fn handle_tcp(
         lock(manager)?.remove_connection(&key, &connection)?;
     }
     Ok(())
+}
+
+/// Wait for the current TIME-WAIT deadline, including extensions from duplicate FINs.
+/// No mutex is held while sleeping. Removal cancels the socket's I/O tasks.
+async fn expire_time_wait(
+    manager: &SharedManager,
+    connection: &SharedConnection,
+) -> io::Result<()> {
+    let stop = lock(connection)?.stop.clone();
+    loop {
+        let deadline = {
+            let state = lock(connection)?;
+            if state.state != TcpState::TimeWait || stop.is_cancelled() {
+                return Ok(());
+            }
+            let Some(deadline) = state.time_wait_deadline else {
+                return Ok(());
+            };
+            deadline
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            _ = time::sleep_until(deadline) => {}
+        }
+        // Recheck under the socket lock: a duplicate FIN may have extended the deadline.
+        let expired = {
+            let mut state = lock(connection)?;
+            if state.state != TcpState::TimeWait || stop.is_cancelled() {
+                return Ok(());
+            }
+            if state.time_wait_deadline.is_some_and(|d| d <= time::Instant::now()) {
+                state.state = TcpState::Closed;
+                state.time_wait_deadline = None;
+                Some(state.key)
+            } else {
+                None
+            }
+        };
+        if let Some(key) = expired {
+            lock(manager)?.remove_connection(&key, connection)?;
+            return Ok(());
+        }
+    }
 }
 
 /// Send the initial SYN or SYN-ACK and start a bounded retry
@@ -623,7 +683,7 @@ mod tests {
                 key().remote_ip,
                 &tcp_packet[IP_HEADER_LEN..]
             )
-            .is_none());
+                .is_none());
         }
     }
 
@@ -919,5 +979,80 @@ mod tests {
             .is_none());
 
         assert!(lock(&connection).unwrap().stop.is_cancelled());
+    }
+
+    fn time_wait_socket() -> (SharedManager, SharedConnection, u32) {
+        let (manager, connection) = pending_handshake();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let id = lock(&manager).unwrap().establish(&key(), tx).unwrap().unwrap();
+        {
+            let mut state = lock(&connection).unwrap();
+            let fin = state.snd_nxt;
+            state.begin_close(fin);
+            assert!(state.acknowledge_fin(fin.wrapping_add(1)));
+            let seq = state.rcv_nxt;
+            assert!(state.receive_fin(seq));
+            assert_eq!(state.state, TcpState::TimeWait);
+        }
+        (manager, connection, id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_wait_expires_and_removes_socket() {
+        let (manager, connection, id) = time_wait_socket();
+        let start = time::Instant::now();
+        expire_time_wait(&manager, &connection).await.unwrap();
+        assert!(start.elapsed() >= crate::connection::TIME_WAIT_DURATION);
+        assert!(lock(&manager).unwrap().get_connection(&key()).is_none());
+        assert!(lock(&manager).unwrap().get_by_socket_id(id).is_none());
+        let state = lock(&connection).unwrap();
+        assert_eq!(state.state, TcpState::Closed);
+        assert!(state.stop.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_wait_restart_extends_expiration() {
+        let (manager, connection, _) = time_wait_socket();
+        let duration = crate::connection::TIME_WAIT_DURATION;
+        let restart = async {
+            time::sleep(duration / 2).await;
+            lock(&connection).unwrap().restart_time_wait();
+            time::sleep(duration / 2).await;
+            assert!(lock(&manager).unwrap().get_connection(&key()).is_some());
+        };
+        let start = time::Instant::now();
+        let (result, ()) = tokio::join!(expire_time_wait(&manager, &connection), restart);
+        result.unwrap();
+        assert!(start.elapsed() >= duration + duration / 2);
+        assert!(lock(&manager).unwrap().get_connection(&key()).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_wait_timer_stops_after_removal() {
+        let (manager, connection, _) = time_wait_socket();
+        lock(&manager).unwrap().remove_connection(&key(), &connection).unwrap();
+        let start = time::Instant::now();
+        expire_time_wait(&manager, &connection).await.unwrap();
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn simultaneous_close_sets_time_wait_deadline() {
+        let (manager, connection) = pending_handshake();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        lock(&manager).unwrap().establish(&key(), tx).unwrap().unwrap();
+        {
+            let mut state = lock(&connection).unwrap();
+            let fin = state.snd_nxt;
+            state.begin_close(fin);
+            let seq = state.rcv_nxt;
+            assert!(state.receive_fin(seq));
+            assert_eq!(state.state, TcpState::Closing);
+            assert!(state.acknowledge_fin(fin.wrapping_add(1)));
+            assert_eq!(state.state, TcpState::TimeWait);
+            assert!(state.time_wait_deadline.is_some());
+        }
+        expire_time_wait(&manager, &connection).await.unwrap();
+        assert!(lock(&manager).unwrap().get_connection(&key()).is_none());
     }
 }

@@ -14,6 +14,12 @@ pub const DEFAULT_IPV4_MSS: u16 = 536;
 
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 const RECEIVE_WINDOW: u16 = u16::MAX;
+/// Maximum segment lifetime used by this educational TCP stack.
+const MSL: Duration = Duration::from_secs(30);
+
+/// Retain connections in TIME-WAIT for twice the MSL.
+pub const TIME_WAIT_DURATION: Duration = Duration::from_secs(MSL.as_secs() * 2);
+
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -76,6 +82,8 @@ pub struct Connection {
     // Removing the connection wakes its sender, writer, and timers.
     pub stop: CancellationToken,
     pub handshake_done: CancellationToken,
+    /// Deadline after which a TIME-WAIT connection can be removed.
+    pub time_wait_deadline: Option<Instant>,
 
     // Bytes are indexed by their TCP sequence number until all preceding
     // bytes arrive.
@@ -110,6 +118,7 @@ impl Connection {
             close_queued: false,
             stop: CancellationToken::new(),
             handshake_done: CancellationToken::new(),
+            time_wait_deadline: None,
             receive_buffer: HashMap::new(),
             pending_fin: None,
         }
@@ -134,6 +143,7 @@ impl Connection {
             close_queued: false,
             stop: CancellationToken::new(),
             handshake_done: CancellationToken::new(),
+            time_wait_deadline: None,
             receive_buffer: HashMap::new(),
             pending_fin: None,
         }
@@ -169,9 +179,9 @@ impl Connection {
     pub fn queue_data(&self, data: &[u8]) -> bool {
         self.can_send()
             && self
-                .event_tx
-                .as_ref()
-                .is_some_and(|tx| tx.send(SendEvent::QueueData(data.to_vec())).is_ok())
+            .event_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(SendEvent::QueueData(data.to_vec())).is_ok())
     }
 
     /// Queue the FIN on the same channel as application data so it follows those bytes.
@@ -283,6 +293,19 @@ impl Connection {
         self.state = next_state;
     }
 
+    /// Enter TIME-WAIT and retain the connection for twice the MSL.
+    fn enter_time_wait(&mut self) {
+        self.state = TcpState::TimeWait;
+        self.restart_time_wait();
+    }
+
+    /// Restart TIME-WAIT when the peer retransmits its FIN.
+    pub fn restart_time_wait(&mut self) {
+        if self.state == TcpState::TimeWait {
+            self.time_wait_deadline = Some(Instant::now() + TIME_WAIT_DURATION);
+        }
+    }
+
     /// Process acknowledgment of our FIN.
     pub fn acknowledge_fin(&mut self, ack: u32) -> bool {
         if self.fin_seq.map(|seq| seq.wrapping_add(1)) != Some(ack) {
@@ -296,7 +319,11 @@ impl Connection {
             _ => return false,
         };
 
-        self.state = next_state;
+        if next_state == TcpState::TimeWait {
+            self.enter_time_wait();
+        } else {
+            self.state = next_state;
+        }
         true
     }
 
@@ -315,7 +342,11 @@ impl Connection {
 
         self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
         self.receive_buffer.clear();
-        self.state = next_state;
+        if next_state == TcpState::TimeWait {
+            self.enter_time_wait();
+        } else {
+            self.state = next_state;
+        }
 
         true
     }
