@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time;
 use tokio_tun::Tun;
+use std::future::Future;
 
 const IP_HEADER_LEN: usize = 20;
 const TCP_HEADER_LEN: usize = 20;
@@ -254,7 +255,11 @@ pub async fn handle_tcp(
     Ok(())
 }
 
-/// Send the first SYN or SYN-ACK and start its retry timer.
+/// Send the initial SYN or SYN-ACK and start a bounded retry
+/// timer for both active and passive TCP handshakes.
+///
+/// Retries stop when the handshake completes, the connection
+/// closes, or the retry limit is exhausted.
 pub async fn start_handshake(
     tun: &Arc<Tun>,
     manager: &SharedManager,
@@ -264,9 +269,6 @@ pub async fn start_handshake(
         let key = lock(connection)?.key;
         lock(manager)?.remove_connection(&key, connection)?;
         return Err(error);
-    }
-    if !lock(connection)?.initiated_locally {
-        return Ok(());
     }
     let (tun, manager, connection) = (tun.clone(), manager.clone(), connection.clone());
     tokio::spawn(async move {
@@ -299,29 +301,57 @@ async fn send_handshake(tun: &Tun, connection: &SharedConnection) -> io::Result<
     send_tcp_packet(tun, key, seq, ack, window, flags, &[]).await
 }
 
-/// Retry the SYN for an active handshake.
+/// Retransmit SYN or SYN-ACK packets until the handshake completes,
+/// the connection closes, or the retry limit is exhausted.
 async fn retry_handshake(
     tun: &Tun,
     manager: &SharedManager,
     connection: &SharedConnection,
 ) -> io::Result<()> {
+    retry_handshake_with(manager, connection, || {
+        send_handshake(tun, connection)
+    })
+        .await
+}
+
+/// Run the bounded handshake retry timer independently of packet I/O.
+///
+/// Separating the timer from transmission allows retransmission,
+/// cancellation, and timeout cleanup to be tested without a TUN
+/// interface.
+async fn retry_handshake_with<F, Fut>(
+    manager: &SharedManager,
+    connection: &SharedConnection,
+    mut retransmit: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<()>>,
+{
     let (stop, done) = {
         let state = lock(connection)?;
         (state.stop.clone(), state.handshake_done.clone())
     };
+
     for attempt in 0..=SYN_RETRIES {
         tokio::select! {
+            biased;
             _ = stop.cancelled() => return Ok(()),
             _ = done.cancelled() => return Ok(()),
             _ = time::sleep(INITIAL_RTO) => {}
         }
+
         let expired = {
             let mut state = lock(connection)?;
-            if !matches!(state.state, TcpState::SynSent | TcpState::SynReceived)
-                || done.is_cancelled()
+
+            if !matches!(
+                state.state,
+                TcpState::SynSent | TcpState::SynReceived
+            ) || done.is_cancelled() || stop.is_cancelled()
             {
                 return Ok(());
             }
+
             if attempt == SYN_RETRIES {
                 state.state = TcpState::Closed;
                 Some(state.key)
@@ -329,19 +359,23 @@ async fn retry_handshake(
                 None
             }
         };
+
         if let Some(key) = expired {
             lock(manager)?.remove_connection(&key, connection)?;
+
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("{}:{} timed out", key.remote_ip, key.remote_port),
             ));
         }
-        if let Err(error) = send_handshake(tun, connection).await {
+
+        if let Err(error) = retransmit().await {
             let key = lock(connection)?.key;
             lock(manager)?.remove_connection(&key, connection)?;
             return Err(error);
         }
     }
+
     Ok(())
 }
 
@@ -656,5 +690,234 @@ mod tests {
     #[test]
     fn effective_mss_supports_small_valid_mtu() {
         assert_eq!(effective_mss(1000, 41).unwrap(), 1);
+    }
+
+    /// Create a registered passive connection without a TUN interface.
+    fn pending_handshake() -> (SharedManager, SharedConnection) {
+        let mut manager = crate::connection::TcpManager::new();
+
+        assert!(manager.register_listener(key().local_port));
+
+        let connection = manager
+            .insert_pending(Connection::new_pending(
+                key(),
+                1000,
+                2000,
+                65535,
+            ))
+            .unwrap();
+
+        (
+            Arc::new(std::sync::Mutex::new(manager)),
+            connection,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_handshake_retries_and_expires() {
+        let (manager, connection) = pending_handshake();
+        let mut retransmissions = 0;
+
+        let result = retry_handshake_with(
+            &manager,
+            &connection,
+            || {
+                retransmissions += 1;
+                std::future::ready(Ok(()))
+            },
+        )
+            .await;
+
+        assert_eq!(retransmissions, SYN_RETRIES);
+        assert_eq!(retransmissions, 3);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+
+        let state = lock(&connection).unwrap();
+        assert_eq!(state.state, TcpState::Closed);
+        assert!(state.stop.is_cancelled());
+        drop(state);
+
+        assert!(lock(&manager)
+            .unwrap()
+            .get_connection(&key())
+            .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn established_handshake_does_not_retransmit() {
+        let (manager, connection) = pending_handshake();
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+
+        let socket_id = lock(&manager)
+            .unwrap()
+            .establish(&key(), event_tx)
+            .unwrap()
+            .unwrap();
+
+        let mut retransmissions = 0;
+
+        let result = retry_handshake_with(
+            &manager,
+            &connection,
+            || {
+                retransmissions += 1;
+                std::future::ready(Ok(()))
+            },
+        )
+            .await;
+
+        assert!(result.is_ok());
+        assert_eq!(retransmissions, 0);
+
+        let state = lock(&connection).unwrap();
+        assert_eq!(state.state, TcpState::Established);
+        assert!(state.handshake_done.is_cancelled());
+        assert!(!state.stop.is_cancelled());
+        drop(state);
+
+        assert!(lock(&manager)
+            .unwrap()
+            .get_by_socket_id(socket_id)
+            .is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_can_complete_after_first_retry() {
+        let (manager, connection) = pending_handshake();
+        let mut retransmissions = 0;
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+
+        let result = retry_handshake_with(
+            &manager,
+            &connection,
+            || {
+                retransmissions += 1;
+
+                let socket_id = lock(&manager)
+                    .unwrap()
+                    .establish(&key(), event_tx.clone())
+                    .unwrap();
+
+                assert!(socket_id.is_some());
+
+                std::future::ready(Ok(()))
+            },
+        )
+            .await;
+
+        assert!(result.is_ok());
+        assert_eq!(retransmissions, 1);
+
+        let state = lock(&connection).unwrap();
+        assert_eq!(state.state, TcpState::Established);
+        assert!(state.handshake_done.is_cancelled());
+        assert!(!state.stop.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removed_handshake_stops_retransmitting() {
+        let (manager, connection) = pending_handshake();
+
+        lock(&manager)
+            .unwrap()
+            .remove_connection(&key(), &connection)
+            .unwrap();
+
+        let mut retransmissions = 0;
+
+        let result = retry_handshake_with(
+            &manager,
+            &connection,
+            || {
+                retransmissions += 1;
+                std::future::ready(Ok(()))
+            },
+        )
+            .await;
+
+        assert!(result.is_ok());
+        assert_eq!(retransmissions, 0);
+        assert!(lock(&connection).unwrap().stop.is_cancelled());
+
+        assert!(lock(&manager)
+            .unwrap()
+            .get_connection(&key())
+            .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_handshake_retains_retry_behavior() {
+        let mut manager = crate::connection::TcpManager::new();
+
+        let connection = manager
+            .create_active(
+                key().local_ip,
+                key().remote_ip,
+                key().remote_port,
+                2000,
+            )
+            .unwrap();
+
+        let active_key = lock(&connection).unwrap().key;
+        let manager = Arc::new(std::sync::Mutex::new(manager));
+
+        let mut retransmissions = 0;
+
+        let result = retry_handshake_with(
+            &manager,
+            &connection,
+            || {
+                retransmissions += 1;
+                std::future::ready(Ok(()))
+            },
+        )
+            .await;
+
+        assert_eq!(retransmissions, SYN_RETRIES);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+
+        assert!(lock(&manager)
+            .unwrap()
+            .get_connection(&active_key)
+            .is_none());
+
+        assert!(lock(&connection).unwrap().stop.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_retransmission_removes_pending_connection() {
+        let (manager, connection) = pending_handshake();
+
+        let result = retry_handshake_with(
+            &manager,
+            &connection,
+            || {
+                std::future::ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Simulated transmission failure",
+                )))
+            },
+        )
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        assert!(lock(&manager)
+            .unwrap()
+            .get_connection(&key())
+            .is_none());
+
+        assert!(lock(&connection).unwrap().stop.is_cancelled());
     }
 }
