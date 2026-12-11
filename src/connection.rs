@@ -20,7 +20,7 @@ const MSL: Duration = Duration::from_secs(30);
 /// Retain connections in TIME-WAIT for twice the MSL.
 pub const TIME_WAIT_DURATION: Duration = Duration::from_secs(MSL.as_secs() * 2);
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(180);
 const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 pub type SharedManager = Arc<Mutex<TcpManager>>;
@@ -434,6 +434,10 @@ impl TcpManager {
         self.connections.values().cloned().collect()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.connections.is_empty()
+    }
+
     /// Remove this connection only if its tuple still points to the same socket.
     pub fn remove_connection(
         &mut self,
@@ -494,9 +498,9 @@ pub async fn close_connections(manager: &SharedManager) -> std::io::Result<()> {
     if !connections.is_empty() {
         eprintln!("Waiting for {} connection(s) to close.", connections.len());
     }
-    for connection in &connections {
+    for connection in connections {
         let pending = {
-            let mut state = lock(connection)?;
+            let mut state = lock(&connection)?;
             if matches!(state.state, TcpState::SynSent | TcpState::SynReceived) {
                 state.state = TcpState::Closed;
                 Some(state.key)
@@ -506,21 +510,13 @@ pub async fn close_connections(manager: &SharedManager) -> std::io::Result<()> {
             }
         };
         if let Some(key) = pending {
-            lock(manager)?.remove_connection(&key, connection)?;
+            lock(manager)?.remove_connection(&key, &connection)?;
         }
     }
 
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-    loop {
-        let mut closing = false;
-        for connection in &connections {
-            let state = lock(connection)?;
-            closing |= !state.stop.is_cancelled()
-                && !matches!(state.state, TcpState::Closed | TcpState::TimeWait);
-        }
-        if !closing {
-            break;
-        }
+    // Keep the listener running through TIME-WAIT so it can ACK retransmitted FINs.
+    while !lock(manager)?.is_empty() {
         if Instant::now() >= deadline {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,

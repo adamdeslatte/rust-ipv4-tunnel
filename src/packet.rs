@@ -16,7 +16,7 @@ use std::future::Future;
 const IP_HEADER_LEN: usize = 20;
 const TCP_HEADER_LEN: usize = 20;
 const TCP_PROTOCOL: u8 = 6;
-const SYN_RETRIES: usize = 3;
+const SYN_RETRIES: usize = 5;
 const SEGMENT_QUEUE_SIZE: usize = 100;
 static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
 
@@ -188,7 +188,7 @@ pub async fn handle_tcp(
         let reply = match previous {
             TcpState::SynSent | TcpState::SynReceived | TcpState::Closed => false,
             TcpState::TimeWait => {
-                if duplicate_fin && ack == state.snd_nxt {
+                if duplicate_fin {
                     state.restart_time_wait();
                 }
                 duplicate_fin
@@ -393,12 +393,13 @@ where
         (state.stop.clone(), state.handshake_done.clone())
     };
 
+    let mut delay = INITIAL_RTO;
     for attempt in 0..=SYN_RETRIES {
         tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
             _ = done.cancelled() => return Ok(()),
-            _ = time::sleep(INITIAL_RTO) => {}
+            _ = time::sleep(delay) => {}
         }
 
         let expired = {
@@ -429,11 +430,27 @@ where
             ));
         }
 
-        if let Err(error) = retransmit().await {
-            let key = lock(connection)?.key;
+        let result = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            _ = done.cancelled() => return Ok(()),
+            result = retransmit() => result,
+        };
+        if let Err(error) = result {
+            let key = {
+                let mut state = lock(connection)?;
+                if done.is_cancelled() || stop.is_cancelled() {
+                    return Ok(());
+                }
+                state.state = TcpState::Closed;
+                state.key
+            };
             lock(manager)?.remove_connection(&key, connection)?;
             return Err(error);
         }
+
+        // Allow more time after each retransmitted SYN or SYN-ACK.
+        delay *= 2;
     }
 
     Ok(())
@@ -616,11 +633,11 @@ fn tcp_checksum_ipv4(source: Ipv4Addr, destination: Ipv4Addr, tcp_segment: &[u8]
 
 fn checksum_sum(bytes: &[u8]) -> u32 {
     let mut sum = 0;
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    for chunk in chunks {
+    let mut chunks = bytes.chunks_exact(2);
+    for chunk in &mut chunks {
         sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
     }
-    if let Some(&last) = remainder.first() {
+    if let Some(&last) = chunks.remainder().first() {
         sum += (last as u32) << 8;
     }
     sum
@@ -776,20 +793,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn passive_handshake_retries_and_expires() {
         let (manager, connection) = pending_handshake();
-        let mut retransmissions = 0;
+        let start = time::Instant::now();
+        let mut retry_times = Vec::new();
 
         let result = retry_handshake_with(
             &manager,
             &connection,
             || {
-                retransmissions += 1;
+                retry_times.push(start.elapsed().as_secs());
                 std::future::ready(Ok(()))
             },
         )
-            .await;
+        .await;
 
-        assert_eq!(retransmissions, SYN_RETRIES);
-        assert_eq!(retransmissions, 3);
+        assert_eq!(retry_times, [1, 3, 7, 15, 31]);
+        assert_eq!(start.elapsed().as_secs(), 63);
         assert_eq!(
             result.unwrap_err().kind(),
             io::ErrorKind::TimedOut
@@ -1001,8 +1019,14 @@ mod tests {
     async fn time_wait_expires_and_removes_socket() {
         let (manager, connection, id) = time_wait_socket();
         let start = time::Instant::now();
-        expire_time_wait(&manager, &connection).await.unwrap();
-        assert!(start.elapsed() >= crate::connection::TIME_WAIT_DURATION);
+        let (expiry, ()) = tokio::join!(
+            expire_time_wait(&manager, &connection),
+            async {
+                crate::connection::close_connections(&manager).await.unwrap();
+                assert!(start.elapsed() >= crate::connection::TIME_WAIT_DURATION);
+            },
+        );
+        expiry.unwrap();
         assert!(lock(&manager).unwrap().get_connection(&key()).is_none());
         assert!(lock(&manager).unwrap().get_by_socket_id(id).is_none());
         let state = lock(&connection).unwrap();
